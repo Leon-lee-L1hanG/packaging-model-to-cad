@@ -1,5 +1,5 @@
 {
-  "step_sha256": "4519c1198f02bbc046df20d503099133c66c8850c4a6e390d3809925916b9018",
+  "step_sha256": "309c80da4f2ac1c30f9187752b26bcce022777ca54be2c9c5f0e4e9a2f47ff68",
   "parts": [
     {
       "id": "P1",
@@ -29,6 +29,11 @@
         "height_adjust_mm": -1,
         "confirmed": true,
         "basis": "原创工艺测试条件"
+      },
+      "flute": {
+        "symbol": "triangle",
+        "angle_deg": 90,
+        "basis": "原创围框工艺指定楞纹沿展开片高度。"
       }
     },
     {
@@ -49,6 +54,11 @@
         "flap_mm": 19,
         "confirmed": true,
         "basis": "原创工艺测试条件"
+      },
+      "flute": {
+        "symbol": "circle",
+        "angle_deg": 0,
+        "basis": "原创盖片工艺指定楞纹沿展开片宽度。"
       }
     },
     {
@@ -65,6 +75,30 @@
         "coordinate_mm": 575,
         "confirmed": true,
         "basis": "穿过衬垫的盲槽"
+      }
+    },
+    {
+      "id": "P5",
+      "name": "手挽孔侧板",
+      "solid_indices": [
+        6
+      ],
+      "role": "packaging",
+      "method": "profile",
+      "profile_normal": [
+        0,
+        0,
+        1
+      ],
+      "profile_x_axis": [
+        1,
+        0,
+        0
+      ],
+      "material": "示例瓦楞纸板",
+      "flute": {
+        "symbol": "omni",
+        "basis": "原创示例工艺明确允许此侧板任意楞向取料。"
       }
     }
   ]

@@ -68,13 +68,19 @@ def displayed_dimension(doc, dimension):
                 is_text = kind in ("TEXT", "MTEXT")
                 if color != (7 if is_text else 1):
                     raise ValueError(f"尺寸块内 {kind} 的实际笔色 ACI {color} 不正确。")
-                leaves.append((kind, color, item.plain_text() if is_text else ""))
+                content = ""
+                position = ()
+                if is_text:
+                    content = item.plain_text()
+                    anchor = item.get_placement()[1] if kind == "TEXT" else item.dxf.insert
+                    position = tuple(round(float(v), 5) for v in anchor)
+                leaves.append((kind, color, content, position))
 
     block = dimension.get_geometry_block()
     if block is None:
         raise ValueError("尺寸缺少可显示的图块。")
     walk(block, dimension.dxf.layer, dimension.dxf.color, set())
-    if not any(kind in ("TEXT", "MTEXT") and label for kind, _, label in leaves):
+    if not any(kind in ("TEXT", "MTEXT") and label for kind, _, label, _ in leaves):
         raise ValueError("尺寸图块内没有可见的数值。")
     return tuple(sorted(leaves))
 
@@ -106,7 +112,7 @@ def _signature(path):
             style = ent.override()
             spec = (d.dimtype & 7, round(float(raw),5), (d.get("text","") or "<>"), displayed_dimension(doc, ent),
                     tuple(style.get(k) for k in ("dimclrd","dimclre","dimclrt")),
-                    tuple((k, vec(d.get(k))) for k in ("defpoint","defpoint2","defpoint3","defpoint4") if d.get(k) is not None))
+                    tuple((k, vec(d.get(k))) for k in ("defpoint","defpoint2","defpoint3","defpoint4","text_midpoint") if d.get(k) is not None))
         elif kind in ("TEXT","ATTDEF"):
             # Group 10 is a calculated left insertion position on justified TEXT.
             # CAD font metrics may change it when reopening. Compare its controlling

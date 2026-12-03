@@ -48,7 +48,10 @@ def axis_key(spec):
     if kind=="aligned":
         return (kind,*sorted(tuple(round(x,5) for x in spec[p]) for p in ("p1","p2")))
     axis=0 if kind=="x" else 1
-    return (kind,spec.get("side","bottom" if axis==0 else "right"),
+    # Opposing slots can project onto the same measured interval. The
+    # dimension nearest the displayed side serves both when they align.
+    return (kind,spec.get("placement","outside"),str(spec.get("view_bounds", "")),
+            str(spec.get("opening_id","")),
             *sorted(round(p[axis],5) for p in (spec["p1"],spec["p2"])))
 
 
@@ -95,10 +98,11 @@ def derived(geometry, cut_layer, fold_layer, ext):
             center=Vec2(circle.ocs().to_wcs(circle.dxf.center))
             result.append({"type":"diameter","center":list(center),"radius":radius,"angle":32,"feature":"hole_diameter"})
             seen_radii.add(round(radius,5))
-    for axis,side in [(0,"bottom"),(1,"left")]:
+    for axis,side in [(0,"bottom"),(1,"right")]:
         if not anchors:
             continue
-        zeros=sorted(anchors,key=lambda p:(round(p[axis],5),p[1-axis]))
+        near_side=lambda p: p[1] if axis==0 else -p[0]
+        zeros=sorted(anchors,key=lambda p:(round(p[axis],5),near_side(p)))
         base=zeros[0]
         centers=sorted([Vec2(c.ocs().to_wcs(c.dxf.center)) for c in circles],key=lambda c:c[axis])
         previous=base
@@ -111,14 +115,12 @@ def derived(geometry, cut_layer, fold_layer, ext):
         for a,b in creases:
             if abs(a[axis]-b[axis])<TOL:
                 pos=round(a[axis],5)
-                # Fold strings are above/right. Use their nearest witness end so a
-                # red extension does not run down the entire visible crease.
-                point=max([a,b],key=lambda q:q[1-axis])
-                if pos not in crease_positions or point[1-axis]>crease_positions[pos][1-axis]:
+                point=min([a,b],key=near_side)
+                if pos not in crease_positions or near_side(point)<near_side(crease_positions[pos]):
                     crease_positions[pos]=point
-        previous=min(anchors,key=lambda p:(round(p[axis],5),-p[1-axis]))
+        previous=zeros[0]
         for _,p in sorted(crease_positions.items()):
-            add(axis,previous,p,"top" if axis==0 else "right","fold_position")
+            add(axis,previous,p,side,"fold_position")
             previous=p
     # In the local (u,v) basis the slot floor is horizontal. Two uninterrupted
     # sidewalls must reach an opening in an extreme edge, with material on both sides.
@@ -175,7 +177,7 @@ def derived(geometry, cut_layer, fold_layer, ext):
                 if depth_key not in used_depth:
                     add(deep_axis,low,p,"left" if deep_axis==1 else "bottom","slot_depth")
                     used_depth.add(depth_key)
-        for (edge,side), mouths in openings.items():
+        for (edge,side), mouths in sorted(openings.items(),key=lambda kv: kv[0][0],reverse=width_axis==1):
             edges=[p for pair in along for p in pair if abs(p[deep_axis]-edge)<TOL]
             first=min(edges,key=lambda p:p[width_axis])
             last=max(edges,key=lambda p:p[width_axis])
@@ -207,7 +209,7 @@ def derived(geometry, cut_layer, fold_layer, ext):
                         any(a.distance(ends[1])<TOL for a,b in edges)):
                     continue
                 result.append({"type":"radius","center":list(center),"radius":arc.dxf.radius,
-                               "angle":arc_angle(arc),"feature":"notch_radius"})
+                               "feature":"notch_radius"})
                 start=min([p for pair in edges for p in pair],key=lambda p:p[width_axis])
                 add(width_axis,start,center,side,"notch_center")
     return result

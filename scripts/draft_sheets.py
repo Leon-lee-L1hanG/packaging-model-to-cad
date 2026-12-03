@@ -11,10 +11,12 @@ import unicodedata
 import ezdxf
 from ezdxf import bbox, zoom
 from ezdxf.enums import TextEntityAlignment
-from ezdxf.math import BoundingBox, Matrix44, Vec2
+from ezdxf.math import BoundingBox, Matrix44, Vec2, is_point_in_polygon_2d
 
 from drafting_linework import prepare_paths
 from drafting_features import aligned_endpoint, arc_angle, axis_key, check_point, derived, snap_points
+from drafting_openings import internal_openings, opening_dimensions
+from flute_marks import add_flute_mark
 
 
 def data(value):
@@ -133,17 +135,46 @@ def finish_dimension(d, h):
     return d.dimension
 
 
-def linear(space, p1, p2, dtype, side, row, ext, h):
+def witness_style(p1,p2,axis,edge,h,geometry):
+    """Shorten only witnesses that would repaint a collinear cut or crease."""
+    style=dimension_style(h)
+    free=None
+    depth=1-axis
+    for index,p in enumerate((p1,p2),1):
+        near,far=sorted((p[depth],edge))
+        for e in geometry:
+            if e.dxftype()!="LINE":
+                continue
+            a,b=e.dxf.start,e.dxf.end
+            if max(abs(a[axis]-p[axis]),abs(b[axis]-p[axis]))>1e-5:
+                continue
+            if min(a[depth],b[depth])+1.e-5 < edge < max(a[depth],b[depth])-1.e-5:
+                # The arrow already lands on the material edge. A witness
+                # along this side would colour the actual outline red.
+                style[f"dimse{index}"]=1
+            lo=max(near,min(a[depth],b[depth]))
+            hi=min(far,max(a[depth],b[depth]))
+            if hi-lo>1e-5:
+                distance=min(abs(edge-lo),abs(edge-hi))
+                free=distance if free is None else min(free,distance)
+    if free is not None:
+        limit=min(free,abs(p1[depth]-edge),abs(p2[depth]-edge))
+        style.update(dimfxlon=1,dimfxl=max(.04*h,limit-.16*h))
+    return style
+
+
+def linear(space, p1, p2, dtype, side, row, ext, h, geometry, edge=None):
     is_x = dtype == "x"
     distance = abs(p2[0]-p1[0]) if is_x else abs(p2[1]-p1[1])
     if distance <= 1e-7:
         raise ValueError(f"{dtype} 标注的两条尺寸界线重合。")
     level = row * 3.8*h
-    edge = {"bottom":ext.extmin.y-level,"top":ext.extmax.y+level,
-            "right":ext.extmax.x+level,"left":ext.extmin.x-level}[side]
+    if edge is None:
+        edge = ext.extmin.y-level if is_x else ext.extmax.x+level
     base = (p1[0],edge) if is_x else (edge,p1[1])
     d = space.add_linear_dim(base,p1,p2,angle=0 if is_x else 90,dimstyle="Standard",
-                             override=dimension_style(h),dxfattribs={"layer":"DIM","color":1})
+                             override=witness_style(p1,p2,0 if is_x else 1,edge,h,geometry),
+                             dxfattribs={"layer":"DIM","color":1})
     narrow = distance < h*(1.4+.66*len(fmt(distance)))
     if narrow:
         offset = h*(1.5+.5*len(fmt(distance)))
@@ -168,25 +199,155 @@ def linear(space, p1, p2, dtype, side, row, ext, h):
     return result
 
 
-def add_dimensions(space, specs, geometry, ext, h, flat, features):
-    result = []
+def aligned_offset(a, b, requested, bounds, h):
+    normal=(b-a).normalize().orthogonal()
+    choices=[]
+    for axis,target in [(0,bounds.extmax.x+3.8*h),(1,bounds.extmin.y-3.8*h)]:
+        if abs(normal[axis])<1e-7:
+            continue
+        sign=(1 if axis==0 else -1)*(1 if normal[axis]>0 else -1)
+        clearance=max(sign*(target-p[axis])/normal[axis] for p in (a,b))
+        offset=sign*max(clearance,abs(requested))
+        choices.append((abs(offset),offset,"right" if axis==0 else "bottom"))
+    _,offset,side=min(choices)
+    return offset,side
+
+
+def local_opening(definition, openings, geometry):
+    if definition.get("opening_id") is not None:
+        return next(h for h in openings if h["id"]==definition["opening_id"])
+    def belongs(p,edges):
+        try:
+            check_point(p,edges)
+            return True
+        except ValueError:
+            return False
+    axis=0 if definition["type"]=="x" else 1
+    p1,p2=(Vec2(definition[key]) for key in ("p1","p2"))
+    for hole in openings:
+        on_hole=[belongs(list(p),hole["edges"]) for p in (p1,p2)]
+        if all(on_hole):
+            return hole
+        if not any(on_hole) or abs(p1[1-axis]-p2[1-axis])>1e-5:
+            continue
+        ref=p2 if on_hole[0] else p1
+        reference_edges=hole["outer"]["edges"]+[e for e in geometry if e.dxf.layer.upper().endswith("_FOLD")]
+        for edge in reference_edges:
+            if edge.dxftype()=="LINE" and abs(edge.dxf.start[axis]-edge.dxf.end[axis])<1e-5 and belongs(list(ref),[edge]):
+                if all(is_point_in_polygon_2d(p1.lerp(p2,t),hole["outer"]["polygon"])>=0 for t in (.25,.5,.75)):
+                    # A manual clearance chooses the engineering datum for this
+                    # opening/axis, replacing the automatically chosen nearest one.
+                    definition["feature"]=("opening_x_clearance","opening_y_clearance")[axis]
+                    if on_hole[1]:
+                        definition["p1"],definition["p2"]=list(p2),list(p1)
+                    return hole
+    raise ValueError("内部标注须量取同一闭合内孔，或由内孔沿测量轴量至真实的基准边或压线。")
+
+
+def clear_local_dimension(dim, hole, geometry, previous, h, baseline=()):
+    label=bbox.extents(dim.get_geometry_block().query("MTEXT TEXT"))
+    points=[Vec2(a,b) for a in (label.extmin.x,label.extmax.x) for b in (label.extmin.y,label.extmax.y)]
+    points.extend(baseline)
+    key=dim.dxf.handle
+    return (all(is_point_in_polygon_2d(p,hole["outer"]["polygon"],abs_tol=1e-5)>=0 for p in points)
+            and not any(key in pair for pair in label_overlap(previous+[dim]))
+            and not any(issue["dimension"]==key or key in issue["intersecting_entities"]
+                        for issue in dimension_line_collisions(previous+[dim],geometry,h)))
+
+
+def discard_dimension(space, dim):
+    name=dim.dxf.geometry
+    space.delete_entity(dim)
+    if name in space.doc.blocks:
+        space.doc.blocks.delete_block(name,safe=False)
+
+
+def local_linear(space, definition, hole, geometry, previous, h):
+    dtype=definition["type"]
+    axis=0 if dtype=="x" else 1
+    bounds=hole["bounds"]
+    feature=definition.get("feature","manual")
+    p1,p2=definition["p1"],definition["p2"]
+    lo,hi=bounds.extmin[1-axis],bounds.extmax[1-axis]
+    # Feature size and clearance occupy different lanes beside the same opening.
+    if feature=="opening_x_clearance":
+        positions=[(p1[1]+1.7*h),(p1[1]-1.7*h),hi+2*h,lo-2*h]
+    elif feature=="opening_y_clearance":
+        positions=[p1[0]+2*h,p1[0]-2*h,lo-2*h,hi+2*h]
+    else:
+        positions=[lo-1.9*h,hi+2*h,lo+2*h,hi-2*h]
+    for pos in positions:
+        if feature in ("opening_width","opening_height"):
+            support=[p for e in hole["edges"] for p in snap_points(e)]
+            p1,p2=[min((p for p in support if abs(p[axis]-end[axis])<1.e-5),
+                       key=lambda p:abs(pos-p[1-axis])) for end in (p1,p2)]
+        d=linear(space,p1,p2,dtype,None,1,bounds,h,geometry,edge=pos)
+        # A witness ending on the outer edge has a short CAD overhang. Only the
+        # baseline and the actual numeral must fit in solid-view territory.
+        baseline=[Vec2(p[0],pos) if axis==0 else Vec2(pos,p[1]) for p in (p1,p2)]
+        if clear_local_dimension(d,hole,geometry,previous,h,baseline):
+            return d
+        discard_dimension(space,d)
+    return None
+
+
+def outer_arc_label(arc, center, radius, specified, ext, h, geometry):
+    """Pick a short ray hitting the actual arc and ending on a bottom or right lane."""
+    angles=[specified] if specified is not None else [330,300,315,0,270,30,60,240,arc_angle(arc)]
+    valid=[a for a in angles if arc_angle(arc,a) is not None]
+    choices=[]
+    for angle in valid:
+        ray=Vec2.from_deg_angle(angle)
+        for component,delta,side in [(ray.x,ext.extmax.x+4*h-center.x,"right"),
+                                    (-ray.y,center.y-ext.extmin.y+4*h,"bottom")]:
+            if component>1e-6:
+                distance=max(radius+2.3*h,delta/component)
+                painted=0.
+                for e in geometry:
+                    if e.dxftype()!="LINE":
+                        continue
+                    a,b=Vec2(e.dxf.start)-center,Vec2(e.dxf.end)-center
+                    if max(abs(a.det(ray)),abs(b.det(ray)))<1e-5:
+                        near,far=sorted((a.dot(ray),b.dot(ray)))
+                        painted+=max(0.,min(distance,far)-max(radius,near))
+                choices.append((painted,distance,side,center+ray*distance))
+    if choices:
+        _,_,side,point=min(choices,key=lambda item:item[:2])
+        return point,side,False
+    ray=Vec2.from_deg_angle(valid[0])
+    return center+ray*(radius+2*h),"right",True
+
+
+def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
+    result,placements = [],[]
     used = Counter()
     chains={}
     details=[]
-    specs=list(specs)
+    # Regions, opening identity and measurement provenance come from the
+    # reviewed geometry, never from user-supplied coordinates or IDs.
+    specs=[{k:v for k,v in s.items() if k not in ("view_bounds","opening_id","feature","chain")}
+           for s in specs]
     for s in specs:
+        if s.get("placement","outside") not in ("inside","outside"):
+            raise ValueError("placement 应为 inside 或 outside。")
         if s["type"] in ("x","y"):
             check_point(s["p1"],geometry)
             check_point(s["p2"],geometry)
+            if s.get("placement")=="inside":
+                s["opening_id"]=local_opening(s, openings, geometry)["id"]
         elif s["type"]=="aligned":
             aligned_endpoint(s["p1"],geometry)
             aligned_endpoint(s["p2"],geometry)
+            if s.get("placement")=="inside":
+                raise ValueError("aligned 当前使用下方或右方外标，内孔宽高可用 x/y 的 inside 模式。")
         elif s["type"] not in ("diameter","radius"):
             raise ValueError(f"不支持的原生尺寸类型 {s['type']}")
     seen={axis_key(s) for s in specs}
+    manual_datums={(s["opening_id"],s["feature"]) for s in specs if "opening_id" in s
+                   and s.get("feature") in ("opening_x_clearance","opening_y_clearance")}
     for s in features:
         key=axis_key(s)
-        if key not in seen:
+        if key not in seen and (s.get("opening_id"),s.get("feature")) not in manual_datums:
             specs.append(s)
             seen.add(key)
     attr = {"layer":"DIM","color":1}
@@ -198,11 +359,13 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features):
             offset=float(definition["offset_mm"])
             if a.distance(b)<1e-6 or not math.isfinite(offset) or abs(offset)<1e-6:
                 raise ValueError("斜向标注的两端须不同，偏置 offset_mm 须为非零有限毫米值。")
+            offset,side=aligned_offset(a,b,offset,ext,h)
             d=space.add_aligned_dim(a,b,offset,dimstyle="Standard",override=dimension_style(h),dxfattribs=attr)
             # ezdxf constructs a rotated linear by default. Set DXF's true aligned
             # subclass so edits preserve endpoint distance rather than a fixed angle.
             d.dimension.dxf.dimtype=(d.dimension.dxf.dimtype & ~15) | 1
             result.append(finish_dimension(d,h))
+            placements.append(side)
             continue
         if dtype=="radius":
             center=Vec2(definition["center"])
@@ -215,10 +378,36 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features):
                 raise ValueError("半径标注的中心、半径和方向未唯一指向实际圆弧。")
             r=arcs[0].dxf.radius
             angle=arc_angle(arcs[0],definition.get("angle"))
-            mark=center+Vec2.from_deg_angle(angle,r+2.3*h)
+            hole=next((hole for hole in openings if arcs[0] in hole["edges"]),None)
+            local=hole is not None and definition.get("placement")!="outside"
+            if definition.get("placement")=="inside" and not hole:
+                raise ValueError("内部半径尺寸须取自闭合内孔的圆弧。")
+            if local:
+                mark=center+Vec2.from_deg_angle(angle,r+2.3*h)
+                side,jog="inside",False
+            else:
+                mark,side,jog=outer_arc_label(arcs[0],center,r,definition.get("angle"),ext,h,geometry)
             d=space.add_radius_dim(center,radius=r,location=mark,dimstyle="Standard",
-                                   override={**dimension_style(h),"dimtmove":1},dxfattribs=attr)
-            result.append(finish_dimension(d,h))
+                                   override={**dimension_style(h),"dimtmove":1,"dimtoh":1},dxfattribs=attr)
+            radial=finish_dimension(d,h)
+            if local and not clear_local_dimension(radial,hole,geometry,result,h):
+                discard_dimension(space,radial)
+                mark,side,jog=outer_arc_label(arcs[0],center,r,definition.get("angle"),ext,h,geometry)
+                d=space.add_radius_dim(center,radius=r,location=mark,dimstyle="Standard",
+                                       override={**dimension_style(h),"dimtmove":1,"dimtoh":1},dxfattribs=attr)
+                radial=finish_dimension(d,h)
+            if jog:
+                # Keep the arrow attached to the actual arc when its ray points
+                # up-left. The jog carries the editable number to the right.
+                block=radial.get_geometry_block()
+                text=block.query("MTEXT").first
+                actual=Vec2(text.dxf.insert)
+                target=Vec2(ext.extmax.x+6*h,min(ext.extmax.y,max(ext.extmin.y,actual.y)))
+                text.translate(target.x-actual.x,target.y-actual.y,0)
+                block.add_line(mark,target-(2.2*h,0),dxfattribs=attr)
+                radial.dxf.text_midpoint=target
+            result.append(radial)
+            placements.append(side)
             continue
         if dtype == "diameter":
             center = Vec2(definition["center"])
@@ -228,13 +417,41 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features):
                           and (radius is None or abs(c.dxf.radius-float(radius))<1e-5)]
             if len(candidates)!=1:
                 raise ValueError("孔径尺寸的中心/半径未唯一对应到本件的原生圆。")
-            d=space.add_diameter_dim(center,radius=candidates[0].dxf.radius,angle=float(definition.get("angle",45)),
-                    dimstyle="Standard",override=dimension_style(h),dxfattribs=attr)
-            result.append(finish_dimension(d,h))
+            circle=candidates[0]
+            hole=next((hole for hole in openings if circle in hole["edges"]),None)
+            if definition.get("placement")=="inside" and not hole:
+                raise ValueError("内部直径标注须取自闭合内孔。")
+            inner_dim=None
+            if hole and definition.get("placement")!="outside":
+                first=float(definition.get("angle",32))
+                for angle in (first,first+180,0,90,270):
+                    d=space.add_diameter_dim(center,radius=circle.dxf.radius,angle=angle,dimstyle="Standard",
+                                             override=dimension_style(h),dxfattribs=attr)
+                    candidate=finish_dimension(d,h)
+                    if clear_local_dimension(candidate,hole,geometry,result,h):
+                        inner_dim=candidate
+                        break
+                    discard_dimension(space,candidate)
+            if inner_dim is not None:
+                result.append(inner_dim)
+                placements.append("inside")
+            else:
+                d=space.add_diameter_dim(center,radius=circle.dxf.radius,location=(ext.extmax.x+4*h,center.y),
+                        dimstyle="Standard",override={**dimension_style(h),"dimtoh":1,"dimtmove":1},dxfattribs=attr)
+                result.append(finish_dimension(d,h))
+                placements.append("right")
             continue
         side = definition.get("side","bottom" if dtype=="x" else "right")
         if (dtype,side) not in (("x","bottom"),("x","top"),("y","left"),("y","right")):
             raise ValueError(f"不支持的标注方向 {dtype}/{side}")
+        if definition.get("placement")=="inside":
+            hole=local_opening(definition,openings,geometry)
+            local_dim=local_linear(space,definition,hole,geometry,result,h)
+            if local_dim is not None:
+                result.append(local_dim)
+                placements.append("inside")
+                continue
+        side = "bottom" if dtype=="x" else "right"
         chain=definition.get("chain")
         row = definition.get("row",chains.get(chain,used[side]+1))
         if not isinstance(row,int) or row<1:
@@ -244,13 +461,15 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features):
             chains[chain]=row
         local=definition.get("view_bounds")
         dim_bounds=BoundingBox(local) if local else ext
-        result.append(linear(space,definition["p1"],definition["p2"],dtype,side,row,dim_bounds,h))
+        result.append(linear(space,definition["p1"],definition["p2"],dtype,side,row,dim_bounds,h,geometry))
+        placements.append(side)
     if flat:
         x0,y0,x1,y1=ext.extmin.x,ext.extmin.y,ext.extmax.x,ext.extmax.y
-        result.append(linear(space,(x0,y0),(x1,y0),"x","bottom",used["bottom"]+1,ext,h))
-        result.append(linear(space,(x1,y0),(x1,y1),"y","right",used["right"]+1,ext,h))
+        result.append(linear(space,(x0,y0),(x1,y0),"x","bottom",used["bottom"]+1,ext,h,geometry))
+        result.append(linear(space,(x1,y0),(x1,y1),"y","right",used["right"]+1,ext,h,geometry))
         details.extend(["overall_width","overall_height"])
-    return result, details
+        placements.extend(["bottom","right"])
+    return result, details, placements
 
 
 def projection_dimensions(part, geometry, names):
@@ -259,10 +478,10 @@ def projection_dimensions(part, geometry, names):
     view_names={v.get("view","").lower() for v in part.get("views",[])}
     for view in part.get("views",[]):
         name=view.get("view","").lower()
-        axes={"front":[(0,"bottom","width"),(1,"left","height")],
+        axes={"front":[(0,"bottom","width"),(1,"right","height")],
               "right":[(0,"bottom","depth")],
-              "section":[(0,"top","width"),(1,"right","height")],
-              "top":[] if "right" in view_names else [(1,"left","depth")]}.get(name,[])
+              "section":[(0,"bottom","width"),(1,"right","height")],
+              "top":[] if "right" in view_names else [(1,"right","depth")]}.get(name,[])
         if not axes:
             continue
         x,y=view["origin_mm"]
@@ -434,11 +653,15 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         if not ext.has_data or ext.size.x<1e-8 or ext.size.y<1e-8:
             raise ValueError(f"{key} 缺少可排版的二维几何。")
         h = max(2.5,min(23., max(ext.size.x,ext.size.y)/55))
+        openings=internal_openings(contour) if flat else []
         if flat:
-            features = derived(drawn,names.get("CUT"),names.get("FOLD"),ext) if spec.get("auto_feature_dimensions",True) else []
+            features=[]
+            if spec.get("auto_feature_dimensions",True):
+                folds=[e for e in drawn if e.dxf.layer==names.get("FOLD")]
+                features=opening_dimensions(openings,folds)+derived(drawn,names.get("CUT"),names.get("FOLD"),ext)
         else:
             features = projection_dimensions(part,drawn,names)
-        dims, sources = add_dimensions(space,spec.get("dimensions",[]),drawn,ext,h,flat,features)
+        dims, sources, placements = add_dimensions(space,spec.get("dimensions",[]),drawn,ext,h,flat,features,openings)
         warnings = as_lines(part.get("warnings"))
         if checks["cut_nodes_with_degree_other_than_two"]:
             warnings.append("刀线存在开口或分叉节点，需复核轮廓。")
@@ -450,6 +673,8 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             warnings.append("有尺寸文字与图线相交，需复核标注位置。")
         if method in ("sleeve","cap") and not (part.get("template_confirmed") and part.get("compensation_recorded")):
             warnings.append("名义展开，折压补偿及接头工艺待核。")
+        marks,mark_report=add_flute_mark(space,part,spec,names,drawn,dims,h)
+        drawn.extend(marks)
         drawn+=dims
         for view in part.get("views",[]):
             if "origin_mm" in view and "size_mm" in view and not groups.get("NOTES"):
@@ -477,7 +702,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         sheets.append({"id":key,"method":method,"source_solids":part.get("source_solids",[]),
             "frame_mm":[x,0,x+width,height],"title_mm":title,"translation_mm":[dx,dy],
             "dimension_values_mm":[d.get_measurement() for d in dims],"node_check":checks,
-            "dimension_sources":sources,
+            "dimension_sources":sources,"dimension_placements":placements,"flute_mark":mark_report,
             "dimension_text_collisions":collisions,"dimension_line_collisions":line_conflicts,"warnings":warnings})
         x+=width+max(height*.06,10)
     if not sheets:

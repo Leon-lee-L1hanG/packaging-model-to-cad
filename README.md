@@ -2,7 +2,7 @@
 
 将三维包装模型分件，输出一个可编辑的 DWG 或 DXF。各件横向并排，保留刀线、折线和原生尺寸。右下题签保留框线、格子及“客户名称、图纸编码、版本”等固定栏名。所有填写值留空，使用者可在 CAD 中补填。
 
-可直接下载[原创示例 DWG](examples/fixture.dwg)。[源模型](examples/fixture.step)含五个实体。[作业单](examples/job.json)选择挡板、围框、开槽盖和阶梯衬垫，排成四框，共 34 个原生尺寸。可抽查挡板的 R6 半圆缺口和 54 mm 定位，以及开槽盖同侧的 16、6、100、6、16 mm 尺寸链。
+可直接下载[原创示例 DWG](examples/fixture.dwg)。[源模型](examples/fixture.step)含六个实体。[作业单](examples/job.json)选择挡板、围框、开槽盖、阶梯衬垫和手挽孔侧板，排成五框。常规尺寸布置在下方和右方，手挽孔的尺寸在侧板内就近标注。三张瓦楞件图分别演示有纹三角、有纹椭圆及全向 `#!`。抽查侧板时，可量取贯穿手孔的总宽 44 mm、高 12 mm。
 
 ## 给同事的用法
 
@@ -17,6 +17,6 @@ python scripts/draw.py build examples/fixture.step examples/job.json output/exam
 
 给 Agent 的一句话指令：
 
-> 使用 packaging-model-to-cad 读取我提供的包装模型，按实际包装件出一份打样 DWG。保留图框、格线和固定栏名，题签填写值留空。图形旁照常写零件信息。核对刀线端点、孔槽、压线与实际标注，告诉我哪些尺寸或工艺还需确认。
+> 使用 packaging-model-to-cad 读取我的包装模型，按实际包装件出一份打样 DWG。常规尺寸标在下方和右方，手挽孔在板内就近标。每个瓦楞件按工艺依据在件内标出楞向。保留图框和固定栏名，题签填写值留空。核对刀线端点、孔槽、压线和尺寸。
 
 STEP/STP 走本地几何引擎。ICS 原生读取需要 Windows 和已安装的 CAXA 3D。DWG 输出需要 AutoCAD Core Console 或 ODA File Converter。依赖、其他输入方式和验图步骤见 [SKILL.md](SKILL.md)。
