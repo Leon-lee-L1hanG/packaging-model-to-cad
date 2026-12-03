@@ -456,7 +456,18 @@ def prepare_geometry(step_path, job, out_dxf):
     drawing.document.units=4
     drawing.document.linetypes.new("VIEW_HIDDEN",dxfattribs={"description":"Hidden edge","pattern":[6,4,-2]})
     parts,used,ids=[],set(),set()
-    overview_solids=set()
+    skipped=[]
+    # Older jobs sometimes included an unflagged assembly projection alongside
+    # the individual manufactured components drawn from the same solids.
+    detail_indices=set()
+    for row in specs:
+        if not isinstance(row,dict) or row.get("role")!="packaging" or row.get("assembly_reference"):
+            continue
+        indices=row.get("solid_indices")
+        if not isinstance(indices,list):
+            continue
+        if row.get("method")!="views" or len(indices)==1 or row.get("representative_rotations_z_deg") is not None:
+            detail_indices.update(i for i in indices if type(i) is int)
     for n,spec in enumerate(specs,1):
         if not isinstance(spec,dict):
             raise ValueError("每个部件必须单独给出选件记录。")
@@ -464,18 +475,26 @@ def prepare_geometry(step_path, job, out_dxf):
         if not isinstance(pid,str) or not pid.strip() or pid in ids:
             raise ValueError("部件 id 为空或重复。")
         ids.add(pid)
-        if spec.get("role")!="packaging":
-            raise ValueError(f"{pid} 未明确声明 role=packaging；请将产品及未核身份实体移出 parts。")
+        role=spec.get("role")
+        if role not in ("packaging","product","assembly","reference"):
+            raise ValueError(f"{pid} 的 role 须说明是包装分件、产品、总装或参考件。")
         indices=spec.get("solid_indices")
         if (not isinstance(indices,list) or not indices or
                 any(type(i) is not int or not 1<=i<=len(solids) for i in indices) or len(indices)!=len(set(indices))):
             raise ValueError(f"{pid} 的 solid_indices 需为不重复的 1 至 {len(solids)} 的实体编号。")
         overview=spec.get("assembly_reference",False)
-        if type(overview) is not bool or (overview and spec.get("method") not in ("views","section")):
-            raise ValueError("assembly_reference 仅用于装配关系视图或剖视。")
-        if not overview and used.intersection(indices):
+        if type(overview) is not bool:
+            raise ValueError("assembly_reference 须为 true 或 false。")
+        if (role=="packaging" and spec.get("method")=="views" and len(indices)>1
+                and spec.get("representative_rotations_z_deg") is None and detail_indices.intersection(indices)):
+            overview=True
+        if role!="packaging" or overview:
+            skipped.append({"id":pid,"name":spec.get("name",pid),"source_solids":indices,
+                            "reason":"assembly" if overview else role})
+            continue
+        if used.intersection(indices):
             raise ValueError(f"{pid} 引用了其他部件已使用的实体。")
-        (overview_solids if overview else used).update(indices)
+        used.update(indices)
         prefix=f"P{n}"
         layers={role:f"{prefix}_{role}" for role in ("CUT","FOLD","VIEW","HIDDEN","SECTION","NOTES")}
         for role,layer in layers.items():
@@ -507,6 +526,8 @@ def prepare_geometry(step_path, job, out_dxf):
             if key in spec:
                 info[key]=spec[key]
         parts.append(info)
+    if not parts:
+        raise ValueError("作业中没有需要制造的纸箱方案分件。请选取箱体、盖、刀卡、隔板或配套内衬。")
     if digest(step)!=identity:
         raise ValueError("读取过程中 STEP 已变更，请重新确认实体编号。")
     target.parent.mkdir(parents=True,exist_ok=True)
@@ -519,10 +540,13 @@ def prepare_geometry(step_path, job, out_dxf):
             raise ValueError("分件 DXF 回读失败。")
         os.replace(candidate,target)
     result={"schema_version":1,"units":"mm","step_sha256":identity,"solid_count":len(solids),
-            "total_solids":len(solids),"parts":parts,"unselected":sorted(set(range(1,len(solids)+1))-used-overview_solids),
+            "total_solids":len(solids),"parts":parts,"unselected":sorted(set(range(1,len(solids)+1))-used),
             "machine_release":False}
-    if overview_solids:
-        result["assembly_reference_solids"]=sorted(overview_solids)
+    if skipped:
+        result["excluded_parts"]=skipped
+        overview_solids={i for row in skipped if row["reason"]=="assembly" for i in row["source_solids"]}
+        if overview_solids:
+            result["assembly_reference_solids"]=sorted(overview_solids)
     if references:
         result["excluded_reference_shapes"]=[{**r,"reason":exclusions[str(r["reference_index"])]} for r in references]
     return result

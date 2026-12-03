@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import unicodedata
 
 import ezdxf
-from ezdxf import bbox, zoom
+from ezdxf import bbox
 from ezdxf.enums import TextEntityAlignment
 from ezdxf.math import BoundingBox, Matrix44, Vec2, intersection_line_line_2d, is_point_in_polygon_2d
 
@@ -18,6 +18,7 @@ from drafting_linework import prepare_paths
 from drafting_features import aligned_endpoint, arc_angle, axis_key, check_point, derived, snap_points
 from drafting_openings import internal_openings, opening_dimensions
 from dimension_witness import outer_witness_anchor
+from sheet_frames import reframe_sheets
 from flute_marks import add_flute_mark
 from title_logo import add_title_logo
 from title_profile import effective_title_values
@@ -694,7 +695,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
     doc.linetypes.new("SHEET_DASH",dxfattribs={"description":"Dashed","pattern":[4,2.8,-1.2]})
     for name, aci in [("FRAME",7),("TITLE_VALUES",7),("DIM",1),("INFO",7)]:
         doc.layers.new(name,dxfattribs={"color":aci})
-    specs = {str(p["id"]):p for p in job.get("parts",[])}
+    specs = {str(p.get("id",f"P{n}")):p for n,p in enumerate(job.get("parts",[]),1)}
     geometry = {}
     for e in source.modelspace():
         geometry.setdefault(e.dxf.layer.upper(),[]).append(e)
@@ -818,7 +819,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         x+=width+max(height*.06,10)
     if not sheets:
         raise ValueError("没有可排版的分件。")
-    zoom.extents(space,factor=1.03)
+    sheets = reframe_sheets(doc,sheets,minimum_frame_mm=job.get("minimum_frame_mm"))
     target=Path(out_dxf)
     target.parent.mkdir(parents=True,exist_ok=True)
     with TemporaryDirectory(dir=target.parent) as td:

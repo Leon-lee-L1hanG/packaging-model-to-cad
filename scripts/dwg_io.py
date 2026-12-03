@@ -130,7 +130,7 @@ def displayed_dimension(doc, dimension):
     return tuple(sorted(leaves))
 
 
-def _signature(path):
+def _signature(path, *, with_paper=False):
     doc = ezdxf.readfile(path)
     if doc.units != 4 or doc.audit().errors:
         raise ValueError("回读需要毫米单位和有效的 DXF 结构。")
@@ -181,6 +181,9 @@ def _signature(path):
         else:
             raise ValueError(f"新增图元 {kind} 需要扩展 DWG 回读校验。")
         data[base + (spec,)] += 1
+    if with_paper:
+        from sheet_layouts import paper_layout_signature
+        return data, paper_layout_signature(doc)
     return data
 
 
@@ -222,9 +225,13 @@ def write_dwg(dxf, dwg, acad=None, oda=None):
         native = _convert(Path(dxf), ".dwg", folder/"write", acad, oda)
         if not native.read_bytes()[:6].startswith(b"AC10"): raise ValueError("DWG 文件头无效。")
         readback = _convert(native, ".dxf", folder/"read", acad, oda)
-        before, after = _signature(dxf), _signature(readback)
+        before, original_layouts = _signature(dxf, with_paper=True)
+        after, saved_layouts = _signature(readback, with_paper=True)
         if before != after:
             raise ValueError("DWG 回读图元不符：" + str(list((before-after).items())[:2]) + " / " + str(list((after-before).items())[:2]))
+        if original_layouts != saved_layouts:
+            raise ValueError("DWG 回读时分件打印布局的纸张、视口或纸面注记发生变化。")
         with native.open("rb") as src, dwg.open("xb") as dest:
             shutil.copyfileobj(src,dest)
-    return {"checked_entities": sum(after.values()), "unit":"mm", "roundtrip":"DWG→DXF"}
+    return {"checked_entities": sum(after.values()), "checked_layouts":len(saved_layouts),
+            "unit":"mm", "roundtrip":"DWG→DXF"}
