@@ -1,0 +1,71 @@
+{
+  "step_sha256": "4519c1198f02bbc046df20d503099133c66c8850c4a6e390d3809925916b9018",
+  "parts": [
+    {
+      "id": "P1",
+      "role": "packaging",
+      "solid_indices": [
+        1
+      ],
+      "name": "双特征挡板",
+      "method": "profile",
+      "material": "示例泡棉"
+    },
+    {
+      "id": "P2",
+      "role": "packaging",
+      "solid_indices": [
+        2
+      ],
+      "name": "两片式围框",
+      "method": "sleeve",
+      "material": "示例瓦楞纸板",
+      "process": {
+        "seam_mm": 13,
+        "panel_adjust_mm": [
+          1,
+          2
+        ],
+        "height_adjust_mm": -1,
+        "confirmed": true,
+        "basis": "原创工艺测试条件"
+      }
+    },
+    {
+      "id": "P3",
+      "role": "packaging",
+      "solid_indices": [
+        3
+      ],
+      "name": "开槽盖",
+      "method": "cap",
+      "material": "示例瓦楞纸板",
+      "process": {
+        "slot_mm": 6,
+        "panel_spans_mm": [
+          106,
+          74
+        ],
+        "flap_mm": 19,
+        "confirmed": true,
+        "basis": "原创工艺测试条件"
+      }
+    },
+    {
+      "id": "P4",
+      "role": "packaging",
+      "solid_indices": [
+        4
+      ],
+      "name": "阶梯式衬垫",
+      "method": "section",
+      "material": "示例泡棉",
+      "section": {
+        "axis": "x",
+        "coordinate_mm": 575,
+        "confirmed": true,
+        "basis": "穿过衬垫的盲槽"
+      }
+    }
+  ]
+}

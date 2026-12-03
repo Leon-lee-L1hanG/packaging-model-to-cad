@@ -1,0 +1,150 @@
+"""Run a packaging model through the skill, publishing a drawing only after readback."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from draft_sheets import draft_sheets
+from dwg_io import write_dwg
+from model_geometry import digest, inventory, prepare_geometry
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def require_new(path):
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(f"输出已存在，请使用新文件名：{path}")
+
+
+def publish(files):
+    # All staged files live under the destination directory. Link without replacing
+    # an existing file, then let TemporaryDirectory discard the staging names.
+    created = []
+    try:
+        for staged, final in files:
+            try:
+                os.link(staged, final)
+            except FileExistsError:
+                raise
+            except OSError:
+                with final.open("xb") as dest:
+                    created.append(final)
+                    with staged.open("rb") as src:
+                        shutil.copyfileobj(src, dest)
+                continue
+            created.append(final)
+    except Exception:
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        raise
+
+
+def step_input(path):
+    if path.suffix.lower() not in (".stp", ".step") or not path.is_file():
+        raise ValueError("请选择现有 STEP/STP；ICS 先用 export-ics 导出一次。")
+    return path.resolve()
+
+
+def export_ics(source, target):
+    if os.name != "nt" or source.suffix.lower() != ".ics" or not source.is_file():
+        raise ValueError("export-ics 需要 Windows、已注册的 CAXA 3D 和现有 .ics 场景。")
+    if target.suffix.lower() not in (".step", ".stp"):
+        raise ValueError("输出扩展名应为 .step 或 .stp。")
+    require_new(target)
+    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    if not compiler.is_file():
+        raise ValueError("未找到 64 位 .NET Framework 编译器。也可在 CAXA 中另存为 STEP。")
+    original = digest(source)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        stage = Path(tmp).resolve()
+        helper = stage / "ExportScene.exe"
+        generated = stage / "scene.stp"
+        subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64", "/codepage:65001",
+                        "/out:" + str(helper), str(Path(__file__).resolve().with_name("ExportScene.cs"))],
+                       check=True, timeout=60)
+        subprocess.run([str(helper), str(source.resolve()), str(generated)], check=True, timeout=300)
+        counts = inventory(generated)
+        if digest(source) != original:
+            raise ValueError("导出途中 ICS 版本变化，请重新核对。")
+        publish([(generated, target)])
+    return {"step": str(target), "step_sha256": counts["step_sha256"], "solids": len(counts["solids"])}
+
+
+def build(args):
+    source = step_input(args.step)
+    target = args.output.resolve()
+    if target.suffix.lower() not in (".dxf", ".dwg"):
+        raise ValueError("请选择 .dwg 或 .dxf 输出。")
+    report = target.with_suffix(target.suffix + ".json")
+    for path in (target, report):
+        require_new(path)
+    job = json.loads(args.job.read_text(encoding="utf-8-sig"))
+    if not isinstance(job, dict) or type(job.get("title_labels", False)) is not bool:
+        raise ValueError("作业单应为 JSON 对象；可选 title_labels 只接受 true 或 false。")
+    if not job.get("step_sha256"):
+        raise ValueError("请将 inspect 返回的 step_sha256 加入作业单，绑定本次选件的模型版本。")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        stage = Path(tmp)
+        geometry = stage / "geometry.dxf"
+        dxf = stage / "sheet.dxf"
+        geom_info = prepare_geometry(source, job, geometry)
+        sheet_info = draft_sheets(geometry, geom_info, job, dxf)
+        final = dxf
+        native = None
+        if target.suffix.lower() == ".dwg":
+            final = stage / "sheet.dwg"
+            native = write_dwg(dxf, final, args.acad, args.oda)
+        manifest = {"drawing_sha256": digest(final), "geometry": geom_info, "drawing": sheet_info,
+                    "dwg_readback": native}
+        staged_report = stage / "report.json"
+        write_json(staged_report, manifest)
+        publish([(staged_report, report), (final, target)])
+    return {"drawing": str(target), "report": str(report), "sheets": len(sheet_info["sheets"]),
+            "native_dimensions": sheet_info["native_dimensions"]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    cmds = parser.add_subparsers(dest="command", required=True)
+    inspect = cmds.add_parser("inspect", help="List the model solids and revision digest.")
+    inspect.add_argument("step", type=Path)
+    inspect.add_argument("--output", type=Path, help="Save inventory to a new JSON file.")
+    draw = cmds.add_parser("build", help="Build one drawing and an adjacent verification report.")
+    draw.add_argument("step", type=Path)
+    draw.add_argument("job", type=Path)
+    draw.add_argument("output", type=Path)
+    draw.add_argument("--acad", help="Path to accoreconsole.exe (or set ACCORECONSOLE).")
+    draw.add_argument("--oda", help="Path to ODAFileConverter (or set ODA_FILE_CONVERTER).")
+    native = cmds.add_parser("export-ics", help="Use CAXA 3D on Windows to export STEP.")
+    native.add_argument("source", type=Path)
+    native.add_argument("output", type=Path)
+    args = parser.parse_args()
+    if args.command == "build":
+        result = build(args)
+    elif args.command == "export-ics":
+        result = export_ics(args.source, args.output)
+    else:
+        result = inventory(step_input(args.step))
+        if args.output:
+            if args.output.suffix.lower() != ".json":
+                raise ValueError("选件清单应保存为 .json。")
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with args.output.open("x", encoding="utf-8") as file:
+                json.dump(result, file, ensure_ascii=False, indent=2)
+            result = {"inventory": str(args.output), "solids": len(result["solids"])}
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))

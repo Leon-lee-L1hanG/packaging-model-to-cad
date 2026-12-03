@@ -1,0 +1,213 @@
+"""Derive dimensions only from native circular holes, straight crease lines and three-sided edge slots."""
+import math
+from ezdxf.math import Vec2
+from drafting_linework import curve_ends, param
+
+TOL=1e-5
+
+
+def snap_points(e):
+    kind=e.dxftype()
+    if kind=="LINE":
+        return [Vec2(e.dxf.start),Vec2(e.dxf.end)]
+    if kind in ("CIRCLE","ARC"):
+        center=Vec2(e.ocs().to_wcs(e.dxf.center))
+        if kind=="CIRCLE":
+            r=e.dxf.radius
+            return [center,center+(r,0),center-(r,0),center+(0,r),center-(0,r)]
+        points=[Vec2(e.start_point),Vec2(e.end_point)]
+        # In a planar DXF the native arc's quadrant extrema may lie between its endpoints.
+        for angle in (0.,90.,180.,270.):
+            if (angle-e.dxf.start_angle)%360 <= (e.dxf.end_angle-e.dxf.start_angle)%360+1e-8:
+                points.append(Vec2(next(iter(e.vertices([angle])))))
+        return points
+    if kind in ("ELLIPSE","SPLINE"):
+        return curve_ends(e)
+    return []
+
+
+def check_point(p, geometry):
+    if not isinstance(p,(list,tuple)) or len(p)!=2 or not all(math.isfinite(float(v)) for v in p):
+        raise ValueError("尺寸取点须为有限的二维毫米坐标。")
+    pt=Vec2(p)
+    for e in geometry:
+        if any(pt.distance(q)<TOL for q in snap_points(e)):
+            return
+        if e.dxftype()=="LINE" and param(Vec2(e.dxf.start),Vec2(e.dxf.end),pt) is not None:
+            return
+        if e.dxftype()=="CIRCLE" and abs(Vec2(e.ocs().to_wcs(e.dxf.center)).distance(pt)-e.dxf.radius)<TOL:
+            return
+    raise ValueError(f"手工标注取点 {p} 未对应到本件已核实的几何端点、直线、圆心或圆周。")
+
+
+def axis_key(spec):
+    kind=spec["type"]
+    if kind in ("diameter","radius"):
+        return (kind,*(round(x,5) for x in spec["center"]),
+                round(spec.get("radius",0),5) if kind=="radius" else None)
+    if kind=="aligned":
+        return (kind,*sorted(tuple(round(x,5) for x in spec[p]) for p in ("p1","p2")))
+    axis=0 if kind=="x" else 1
+    return (kind,spec.get("side","bottom" if axis==0 else "right"),
+            *sorted(round(p[axis],5) for p in (spec["p1"],spec["p2"])))
+
+
+def arc_angle(arc, world_angle=None):
+    """Return a WCS direction on this actual arc, or None if the ray misses it."""
+    center=Vec2(arc.ocs().to_wcs(arc.dxf.center))
+    span=(arc.dxf.end_angle-arc.dxf.start_angle)%360
+    if world_angle is None:
+        sample=Vec2(next(iter(arc.vertices([arc.dxf.start_angle+span*.36]))))
+        return (sample-center).angle_deg
+    angle=float(world_angle)
+    if not math.isfinite(angle):
+        raise ValueError("圆弧标注方向应为有限角度。")
+    reached=center+Vec2.from_deg_angle(angle,arc.dxf.radius)
+    local=arc.ocs().from_wcs((reached.x,reached.y,arc.start_point.z))
+    native=(Vec2(local)-Vec2(arc.dxf.center)).angle_deg
+    shift=(native-arc.dxf.start_angle)%360
+    return angle if min(shift,360-shift)<1.e-7 or shift<=span+1.e-7 else None
+
+
+def aligned_endpoint(p,geometry):
+    check_point(p,geometry)
+    for e in geometry:
+        ends=[Vec2(e.dxf.start),Vec2(e.dxf.end)] if e.dxftype()=="LINE" else curve_ends(e)
+        if any(Vec2(p).distance(end)<TOL for end in ends):
+            return
+    raise ValueError(f"斜向尺寸取点 {p} 未对应到实际图元的端点。")
+
+
+def derived(geometry, cut_layer, fold_layer, ext):
+    cut=[e for e in geometry if e.dxf.layer==cut_layer]
+    fold=[e for e in geometry if e.dxf.layer==fold_layer and e.dxftype()=="LINE"]
+    anchors=[p for e in cut for p in snap_points(e)]
+    circles=[e for e in cut if e.dxftype()=="CIRCLE"]
+    seg=[(Vec2(e.dxf.start),Vec2(e.dxf.end)) for e in cut if e.dxftype()=="LINE"]
+    result=[]
+    def add(axis,a,b,side,feature):
+        if abs(a[axis]-b[axis])>TOL:
+            result.append({"type":"xy"[axis],"p1":list(a),"p2":list(b),"side":side,"feature":feature})
+    seen_radii=set()
+    for circle in circles:
+        radius=circle.dxf.radius
+        if round(radius,5) not in seen_radii:
+            center=Vec2(circle.ocs().to_wcs(circle.dxf.center))
+            result.append({"type":"diameter","center":list(center),"radius":radius,"angle":32,"feature":"hole_diameter"})
+            seen_radii.add(round(radius,5))
+    for axis,side in [(0,"bottom"),(1,"left")]:
+        if not anchors:
+            continue
+        zeros=sorted(anchors,key=lambda p:(round(p[axis],5),p[1-axis]))
+        base=zeros[0]
+        centers=sorted([Vec2(c.ocs().to_wcs(c.dxf.center)) for c in circles],key=lambda c:c[axis])
+        previous=base
+        for c in centers:
+            if c[axis]-previous[axis]>TOL:
+                add(axis,previous,c,side,"hole_center")
+                previous=c
+        creases=[(Vec2(e.dxf.start),Vec2(e.dxf.end)) for e in fold]
+        crease_positions={}
+        for a,b in creases:
+            if abs(a[axis]-b[axis])<TOL:
+                pos=round(a[axis],5)
+                # Fold strings are above/right. Use their nearest witness end so a
+                # red extension does not run down the entire visible crease.
+                point=max([a,b],key=lambda q:q[1-axis])
+                if pos not in crease_positions or point[1-axis]>crease_positions[pos][1-axis]:
+                    crease_positions[pos]=point
+        previous=min(anchors,key=lambda p:(round(p[axis],5),-p[1-axis]))
+        for _,p in sorted(crease_positions.items()):
+            add(axis,previous,p,"top" if axis==0 else "right","fold_position")
+            previous=p
+    # In the local (u,v) basis the slot floor is horizontal. Two uninterrupted
+    # sidewalls must reach an opening in an extreme edge, with material on both sides.
+    for width_axis in (0,1):
+        deep_axis=1-width_axis
+        along=[(a,b) for a,b in seg if abs(a[deep_axis]-b[deep_axis])<TOL]
+        walls=[(a,b) for a,b in seg if abs(a[width_axis]-b[width_axis])<TOL]
+        # The cut floor can be split at a fold T-junction. Reconstruct only its
+        # analysis interval; the delivered CAD entities remain node-to-node.
+        rows={}
+        for a,b in along:
+            rows.setdefault(round(a[deep_axis],5),[]).append(sorted([a,b],key=lambda p:p[width_axis]))
+        along=[]
+        for intervals in rows.values():
+            intervals.sort(key=lambda pair:pair[0][width_axis])
+            for lo,hi in intervals:
+                if along and abs(along[-1][1][deep_axis]-lo[deep_axis])<TOL and abs(along[-1][1][width_axis]-lo[width_axis])<TOL:
+                    along[-1]=(along[-1][0],hi)
+                else:
+                    along.append((lo,hi))
+        def wall_reaches(x,lo,hi):
+            intervals=sorted((min(a[deep_axis],b[deep_axis]),max(a[deep_axis],b[deep_axis]))
+                             for a,b in walls if abs(a[width_axis]-x)<TOL)
+            reach=lo
+            for p,q in intervals:
+                if p<=reach+TOL and q>reach:
+                    reach=q
+            return reach>=hi-TOL
+        used_depth=set()
+        openings={}
+        for a,b in along:
+            low,high=sorted([a,b],key=lambda p:p[width_axis])
+            floor=low[deep_axis]
+            for edge,side in [(ext.extmin[deep_axis],"bottom" if width_axis==0 else "left"),
+                              (ext.extmax[deep_axis],"top" if width_axis==0 else "right")]:
+                if abs(edge-floor)<TOL:
+                    continue
+                edge_intervals=[sorted([p[width_axis],q[width_axis]]) for p,q in along
+                                if abs(p[deep_axis]-edge)<TOL]
+                x,y=low[width_axis],high[width_axis]
+                if not any(abs(end-x)<TOL for start,end in edge_intervals) or not any(
+                        abs(start-y)<TOL for start,end in edge_intervals):
+                    continue
+                if any(min(end,y)-max(start,x)>TOL for start,end in edge_intervals):
+                    continue
+                v0,v1=sorted([edge,floor])
+                if not all(wall_reaches(u,v0,v1) for u in [x,y]):
+                    continue
+                p=[0.,0.]; q=[0.,0.]
+                p[width_axis],q[width_axis]=x,y
+                p[deep_axis]=q[deep_axis]=edge
+                openings.setdefault((edge,side),[]).append((p,q))
+                depth_key=(side,round(v1-v0,5))
+                if depth_key not in used_depth:
+                    add(deep_axis,low,p,"left" if deep_axis==1 else "bottom","slot_depth")
+                    used_depth.add(depth_key)
+        for (edge,side), mouths in openings.items():
+            edges=[p for pair in along for p in pair if abs(p[deep_axis]-edge)<TOL]
+            first=min(edges,key=lambda p:p[width_axis])
+            last=max(edges,key=lambda p:p[width_axis])
+            previous=first
+            chain="slot-chain-"+side
+            def chain_dim(a,b,feature):
+                if b[width_axis]-a[width_axis]>TOL:
+                    add(width_axis,a,b,side,feature)
+                    result[-1]["chain"]=chain
+            for i,(start,end) in enumerate(sorted(mouths,key=lambda pair:pair[0][width_axis])):
+                chain_dim(previous,start,"slot_edge_margin" if i==0 else "slot_clear_gap")
+                chain_dim(start,end,"slot_width")
+                previous=end
+            chain_dim(previous,last,"slot_edge_margin")
+        # A half-round edge notch needs two different material edges at its
+        # mouth. A round corner or a complete bore does not satisfy these tests.
+        for arc in (e for e in cut if e.dxftype()=="ARC"):
+            span=(arc.dxf.end_angle-arc.dxf.start_angle)%360
+            if abs(span-180.)>1e-5:
+                continue
+            center=Vec2(arc.ocs().to_wcs(arc.dxf.center))
+            ends=sorted([Vec2(arc.start_point),Vec2(arc.end_point)],key=lambda p:p[width_axis])
+            for edge,side in [(ext.extmin[deep_axis],"bottom" if width_axis==0 else "left"),
+                               (ext.extmax[deep_axis],"top" if width_axis==0 else "right")]:
+                if any(abs(p[deep_axis]-edge)>TOL for p in [center,*ends]):
+                    continue
+                edges=[sorted([p,q],key=lambda k:k[width_axis]) for p,q in along if abs(p[deep_axis]-edge)<TOL]
+                if not (any(b.distance(ends[0])<TOL for a,b in edges) and
+                        any(a.distance(ends[1])<TOL for a,b in edges)):
+                    continue
+                result.append({"type":"radius","center":list(center),"radius":arc.dxf.radius,
+                               "angle":arc_angle(arc),"feature":"notch_radius"})
+                start=min([p for pair in edges for p in pair],key=lambda p:p[width_axis])
+                add(width_axis,start,center,side,"notch_center")
+    return result

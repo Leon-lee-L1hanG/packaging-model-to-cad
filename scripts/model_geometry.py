@@ -1,0 +1,515 @@
+"""Extract selected packaging components from STEP into separate millimetre DXF layers."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import cadquery as cq
+from cadquery.occ_impl.exporters.dxf import DxfDocument
+import ezdxf
+from OCP.BRepLib import BRepLib
+from OCP.HLRAlgo import HLRAlgo_Projector
+from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
+from OCP.IFSelect import IFSelect_RetDone
+from OCP.STEPControl import STEPControl_Reader
+from OCP.TColStd import TColStd_SequenceOfAsciiString
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+
+class CannotFlatten(ValueError):
+    """The geometry or supplied manufacturing choices do not define a flat pattern."""
+
+
+def plane_for(face, x_direction=None):
+    normal = face.normalAt()
+    lines = sorted((e for e in face.outerWire().Edges() if e.geomType() == "LINE"),
+                   key=lambda e: e.Length(), reverse=True)
+    if x_direction is not None:
+        axis = unit_vector(x_direction, "profile_x_axis")
+        if abs(axis.dot(normal)) > 1e-6:
+            raise ValueError("profile_x_axis must be in the selected profile plane.")
+    elif lines:
+        axis = (lines[0].endPoint() - lines[0].startPoint()).normalized()
+        values = axis.toTuple()
+        if max(values, key=abs) < 0:
+            axis = -axis
+    else:
+        axis = cq.Vector(1, 0, 0) if abs(normal.x) < .9 else cq.Vector(0, 1, 0)
+        axis = (axis - normal * normal.dot(axis)).normalized()
+    return cq.Plane(face.Center(), xDir=axis, normal=normal)
+
+
+def discrepancy(a, b):
+    """Boolean differences in both directions reject equal-volume shapes with different features."""
+    return max(sum(abs(s.Volume()) for s in difference.Solids()) for difference in (a.cut(b), b.cut(a)))
+
+
+def is_rectangle(wire):
+    edges = wire.Edges()
+    if len(edges) != 4 or any(e.geomType() != "LINE" for e in edges):
+        return False
+    bounds = wire.BoundingBox()
+    return (bounds.zlen < 1e-5 and min(bounds.xlen, bounds.ylen) > 1e-5
+            and abs(cq.Face.makeFromWires(wire).Area() - bounds.xlen*bounds.ylen) < max(1e-5, bounds.xlen*bounds.ylen*1e-8))
+
+
+def recognize_box(solid):
+    # One open rim in a cap and two in a sleeve. Verify all six faces' worth of material
+    # by rebuilding the solid before interpreting the opening as packaging geometry.
+    faces = solid.Faces()
+    if len(faces) not in (10, 11) or any(f.geomType() != "PLANE" for f in faces):
+        return None
+    for face in faces:
+        if len(face.innerWires()) != 1:
+            continue
+        plane = plane_for(face)
+        rim = plane.toLocalCoords(face)
+        outer, inner = rim.outerWire(), rim.innerWires()[0]
+        if not is_rectangle(outer) or not is_rectangle(inner):
+            continue
+        b, h = outer.BoundingBox(), inner.BoundingBox()
+        walls = [h.xmin-b.xmin, b.xmax-h.xmax, h.ymin-b.ymin, b.ymax-h.ymax]
+        t = sum(walls)/4
+        if t <= 1e-5 or max(abs(x-t) for x in walls) > 1e-5 or t > .15*min(b.xlen, b.ylen):
+            continue
+        local = plane.toLocalCoords(solid)
+        limits = local.BoundingBox()
+        depth = limits.zlen
+        through = len(faces) == 10
+        # A shallow rectangular washer has an exact pierced-plate profile.
+        if through and depth <= 4*t:
+            continue
+        if depth <= t or abs(limits.zmax) > 1e-5:
+            continue
+        z0 = limits.zmin
+        stock = cq.Solid.makeBox(b.xlen, b.ylen, depth, (b.xmin, b.ymin, z0))
+        bottom = z0 if through else z0+t
+        cavity = cq.Solid.makeBox(h.xlen, h.ylen, -bottom, (h.xmin, h.ymin, bottom))
+        residual = discrepancy(local, stock.cut(cavity))
+        if residual < max(.0001, solid.Volume()*1e-9):
+            return {"kind": "sleeve" if through else "cap", "outside_mm": [b.xlen,b.ylen,depth],
+                    "wall_mm": t, "midplane_mm": [b.xlen-t,b.ylen-t], "shape_residual_mm3": residual}
+    return None
+
+
+def unit_vector(values, name):
+    if not isinstance(values, (list,tuple)) or len(values)!=3:
+        raise ValueError(f"{name} must be a three-dimensional direction.")
+    vector = cq.Vector(*(finite(v, name) for v in values))
+    if vector.Length < 1e-8:
+        raise ValueError(f"{name} cannot be zero.")
+    return vector.normalized()
+
+
+def constant_profile(solid, spec):
+    faces = sorted((f for f in solid.Faces() if f.geomType() == "PLANE"), key=lambda f: f.Area(), reverse=True)
+    volume = solid.Volume()
+    tolerance = max(1e-5, volume*1e-9)
+    chosen = unit_vector(spec["profile_normal"], "profile_normal") if "profile_normal" in spec else None
+    declared = finite(spec["thickness_mm"],"thickness_mm") if "thickness_mm" in spec else None
+    if declared is not None and declared <= 0.:
+        raise ValueError("thickness_mm 必须为正。")
+    for first in faces:
+        area = first.Area()
+        normal = first.normalAt()
+        if chosen is not None and chosen.dot(normal)<1-1e-7:
+            continue
+        for other in faces:
+            if abs(area - other.Area()) > max(1e-5, area*1e-8) or normal.dot(other.normalAt()) > -.99999999:
+                continue
+            depth = (first.Center() - other.Center()).dot(normal)
+            if depth <= 1e-7 or abs(area * depth-volume) > tolerance:
+                continue
+            if declared is not None and not math.isclose(depth,declared,rel_tol=1e-8,abs_tol=1e-5):
+                continue
+            candidate = cq.Solid.extrudeLinear(first, -normal*depth)
+            residual = discrepancy(solid, candidate)
+            if residual <= tolerance:
+                plane = plane_for(first, spec.get("profile_x_axis"))
+                profile = plane.toLocalCoords(first)
+                return profile, {"kind":"extrusion", "thickness_mm":depth, "area_mm2":area,
+                                 "holes":len(first.innerWires()), "shape_residual_mm3":residual,
+                                 "profile_normal":list(normal.toTuple()), "profile_x_axis":list(plane.xDir.toTuple())}
+    raise CannotFlatten("未识别为等截面直挤出件或受支持的均匀厚矩形围框/盖；可使用三视图模式。")
+
+
+def design_parameter(options, key, maximum=None):
+    raw = options.get(key)
+    if raw is None or raw == "":
+        raise CannotFlatten(f"名义展开需要输入 {key}（mm）。")
+    if isinstance(raw, bool):
+        raise CannotFlatten(f"{key} 必须是以毫米表示的数值。")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise CannotFlatten(f"{key} 必须是以毫米表示的数值。") from None
+    if not math.isfinite(value) or value <= 0 or maximum is not None and value >= maximum:
+        raise CannotFlatten(f"{key} 必须大于 0" + (f"，小于 {maximum:g} mm。" if maximum else "。"))
+    return value
+
+
+def finite(value, field):
+    if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value):
+        raise ValueError(f"{field} must be a finite number.")
+    return float(value)
+
+
+def adjusted(options, absolute, correction, original):
+    if absolute in options and correction in options:
+        raise ValueError(f"Supply either {absolute} or {correction}, not both.")
+    key = absolute if absolute in options else correction
+    values = options.get(key, [0.]*len(original))
+    values = [values] if not isinstance(values,(tuple,list)) else values
+    if len(values) != len(original):
+        raise ValueError(f"{key} requires {len(original)} value(s).")
+    resolved = [finite(v,key)+(0. if key==absolute else d) for v,d in zip(values,original)]
+    if min(resolved) <= 0.:
+        raise ValueError(f"{key} produces a nonpositive dimension.")
+    return resolved, key in options
+
+
+def blank(box, options):
+    a, b = box["midplane_mm"]
+    h = box["outside_mm"][2]
+    (a,b), spans_known = adjusted(options,"panel_spans_mm","panel_adjust_mm",[a,b])
+    basis = str(options.get("basis","")).strip()
+    info = {**box, "thickness_mm":box["wall_mm"], "applied_panel_spans_mm":[a,b],
+            "process_basis":basis,"template_confirmed":options.get("confirmed") is True and bool(basis)}
+    if box["kind"] == "sleeve":
+        (h,), height_known = adjusted(options,"height_mm","height_adjust_mm",[h])
+        seam = design_parameter(options, "seam_mm")
+        w = seam+a+b
+        nodes = [0,seam,seam+a,w]
+        points = [(x,0) for x in nodes]+[(x,h) for x in reversed(nodes)]
+        fold = [((x,0),(x,h)) for x in nodes[1:-1]]
+        return points, fold, {**info,"blank_size_mm":[w,h],"pieces_per_instance":2,"seam_mm":seam,
+                              "compensation_recorded":spans_known and height_known,
+                              "basis":"两片式矩形围框，接头按工艺表，压线间距以中面加所列调整量或确认尺寸生成。"}
+    (f,), flap_known = adjusted(options,"flap_mm","flap_adjust_mm",[h-box["wall_mm"]/2])
+    slot = design_parameter(options,"slot_mm", min(2*f, a, b))
+    w, height = a+2*f,b+2*f
+    g = slot/2
+    x0, x1 = f, f+a
+    lo, hi = f, f+b
+    points = [(0,0),(x0-g,0),(x0-g,lo),(x0+g,lo),(x0+g,0),
+              (x1-g,0),(x1-g,lo),(x1+g,lo),(x1+g,0),(w,0),(w,height),
+              (x1+g,height),(x1+g,hi),(x1-g,hi),(x1-g,height),
+              (x0+g,height),(x0+g,hi),(x0-g,hi),(x0-g,height),(0,height)]
+    fold = [((x,lo),(x,hi)) for x in (x0,x1)]
+    for y in (lo,hi):
+        fold.extend([((l,y),(r,y)) for l,r in ((0,x0-g),(x0+g,x1-g),(x1+g,w))])
+    return points, fold, {**info, "blank_size_mm":[w,height], "pieces_per_instance":1,"slot_mm":slot,
+                          "compensation_recorded":spans_known and flap_known,
+                          "slot_depth_mm":f, "slot_count":4, "basis":"四槽直壁盖，槽宽按工艺表，压线与侧舌按所列调整量或确认尺寸生成。"}
+
+
+def write_profile(drawing, profile, layer):
+    b = profile.BoundingBox()
+    flat = profile.translate((-b.xmin, -b.ymin, -b.zmin))
+    drawing.add_shape(cq.Workplane("XY").newObject(flat.Edges()), layer)
+    return [b.xlen,b.ylen]
+
+
+def write_blank(drawing, points, folds, layers):
+    def line(a, b, layer):
+        drawing.msp.add_line(a,b,dxfattribs={"layer":layers[layer]})
+    nodes = [pt for segment in folds for pt in segment]
+    for a, b in zip(points, points[1:]+points[:1]):
+        # Split straight cuts at any crease endpoint, retaining native topology.
+        dx,dy = b[0]-a[0],b[1]-a[1]
+        length2 = dx*dx+dy*dy
+        stops = {0.:a,1.:b}
+        for pt in nodes:
+            t=((pt[0]-a[0])*dx+(pt[1]-a[1])*dy)/length2
+            if 0<t<1 and math.dist(pt,(a[0]+t*dx,a[1]+t*dy))<1e-7:
+                stops[t]=pt
+        chain=[stops[t] for t in sorted(stops)]
+        for p,q in zip(chain,chain[1:]):
+            line(p,q,"CUT")
+    for a, b in folds:
+        line(a,b,"FOLD")
+
+
+def view_edges(solid, direction, right):
+    hlr = HLRBRep_Algo()
+    hlr.Add(solid.wrapped)
+    hlr.Projector(HLRAlgo_Projector(gp_Ax2(gp_Pnt(), gp_Dir(*direction), gp_Dir(*right))))
+    hlr.Update()
+    hlr.Hide()
+    result = HLRBRep_HLRToShape(hlr)
+    groups = {}
+    for layer, compounds in (("VIEW", [result.VCompound(),result.Rg1LineVCompound(),result.OutLineVCompound()]),
+                             ("HIDDEN", [result.HCompound(),result.OutLineHCompound()])):
+        edges = []
+        for compound in compounds:
+            if compound.IsNull():
+                continue
+            BRepLib.BuildCurves3d_s(compound, 1e-6)
+            edges.extend(cq.Shape.cast(compound).Edges())
+        groups[layer] = [e for e in edges if e.Length() > 1e-7]
+    if not groups["VIEW"]:
+        raise ValueError("原生投影未返回可见边。")
+    if groups["HIDDEN"]:
+        # On an orthographic view the rear edge of a box can fall exactly on its
+        # front outline. Retain only hidden intervals not occupied by a visible curve.
+        hidden = cq.Compound.makeCompound(groups["HIDDEN"]).cut(cq.Compound.makeCompound(groups["VIEW"]))
+        groups["HIDDEN"] = [e for e in hidden.Edges() if e.Length() > 1e-7]
+    return groups, cq.Compound.makeCompound(groups["VIEW"]).BoundingBox()
+
+
+def put_edges(drawing, edges, layer, offset):
+    if edges:
+        drawing.add_shape(cq.Workplane("XY").newObject([e.translate(offset) for e in edges]), layer)
+
+
+def draw_views(drawing, shape, layers, section=None):
+    specs = [("front",(0,-1,0),(1,0,0)), ("top",(0,0,1),(1,0,0)), ("right",(1,0,0),(0,1,0))]
+    views = [(name,*view_edges(shape,n,x)) for name,n,x in specs]
+    front,top = views[0][2],views[1][2]
+    pad = max(12., .20*max(front.xlen,front.ylen))
+    placed=[]
+    for name, groups, box in views:
+        x = front.xlen+pad if name=="right" else 0.
+        y = front.ylen+pad if name=="top" else 0.
+        for role,edges in groups.items():
+            put_edges(drawing,edges,layers[role],(x-box.xmin,y-box.ymin,0))
+        placed.append({"view":name,"origin_mm":[x,y],"size_mm":[box.xlen,box.ylen],
+                       "visible_edges":len(groups["VIEW"]),"hidden_edges":len(groups["HIDDEN"])})
+    if section is not None:
+        if not isinstance(section,dict) or section.get("confirmed") is not True or not str(section.get("basis") or "").strip():
+            raise ValueError("剖面需要记录选择剖切位置的依据并确认。")
+        axis=str(section.get("axis","")).lower()
+        if axis not in ("x","y","z"):
+            raise ValueError("剖面 axis 应为源装配坐标系的 x、y 或 z。")
+        coordinate=finite(section.get("coordinate_mm"),"section.coordinate_mm")
+        i="xyz".index(axis)
+        bb=shape.BoundingBox()
+        if not getattr(bb,axis+"min")+1e-7 < coordinate < getattr(bb,axis+"max")-1e-7:
+            raise ValueError("剖面未穿过实体内部。")
+        center=[(bb.xmin+bb.xmax)/2,(bb.ymin+bb.ymax)/2,(bb.zmin+bb.zmax)/2]
+        center[i]=coordinate
+        normal=[0,0,0]
+        normal[i]=1
+        plane=cq.Plane(center,xDir=(0,1,0) if axis=="x" else (1,0,0),normal=normal)
+        size=2*bb.DiagonalLength+1
+        cutter=cq.Face.makeFromWires(cq.Workplane(plane).rect(size,size).val())
+        faces=shape.intersect(cutter).Faces()
+        if not faces or any(not f.isValid() or f.Area()<1e-8 for f in faces):
+            raise ValueError("确认的剖切面没有可读截面。")
+        sections=cq.Compound.makeCompound([plane.toLocalCoords(f) for f in faces])
+        box=sections.BoundingBox()
+        x=max(front.xlen,top.xlen)+pad
+        y=max(front.ylen,views[2][2].ylen)+pad
+        put_edges(drawing,sections.Edges(),layers["SECTION"],(x-box.xmin,y-box.ymin,-box.zmin))
+        placed.append({"view":"section","origin_mm":[x,y],"size_mm":[box.xlen,box.ylen],
+                       "axis":axis,"coordinate_mm":coordinate,"basis":section["basis"],
+                       "section_faces":len(faces),"area_mm2":sum(f.Area() for f in faces)})
+    size=[max(row["origin_mm"][i]+row["size_mm"][i] for row in placed) for i in (0,1)]
+    return {"views":placed,"size_mm":size,"basis":"沿源装配坐标作第三角法正交投影，剖视按指定位置求精确平面交集。"}
+
+
+def load_step(path):
+    reader=STEPControl_Reader()
+    if reader.ReadFile(str(path))!=IFSelect_RetDone:
+        raise ValueError("STEP 无法读取。")
+    length,angle,solid_angle=(TColStd_SequenceOfAsciiString() for _ in range(3))
+    reader.FileUnits(length,angle,solid_angle)
+    if not length.Length():
+        raise ValueError("STEP 未声明长度单位；请在原 CAD 中检查单位并重新导出。")
+    reader.SetSystemLengthUnit(1.0)  # millimetres
+    count=reader.NbRootsForTransfer()
+    if not count or reader.TransferRoots()!=count or not reader.NbShapes():
+        raise ValueError("STEP 存在不能完整转入的根节点。")
+    root=cq.Shape.cast(reader.OneShape())
+    def check_shape(shape):
+        typ=shape.ShapeType()
+        if typ in ("Compound","CompSolid"):
+            for child in shape:
+                check_shape(child)
+        elif typ!="Solid":
+            raise ValueError(f"STEP 含独立的 {typ}；请在原 CAD 中选取实体导出。")
+    check_shape(root)
+    solids=root.Solids()
+    if not solids:
+        raise ValueError("STEP 没有三维实体。")
+    return solids
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        h=hashlib.sha256()
+        for block in iter(lambda:stream.read(1024*1024),b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def inventory(step_path):
+    step=Path(step_path)
+    solids=load_step(step)
+    entries=[]
+    for i,s in enumerate(solids,1):
+        b=s.BoundingBox()
+        entries.append({"solid_index":i,"bbox_mm":[b.xmin,b.ymin,b.zmin,b.xmax,b.ymax,b.zmax],
+                        "volume_mm3":s.Volume(),"valid":s.isValid()})
+    return {"step_sha256":digest(step),"units":"mm","solids":entries}
+
+
+def draw_part(drawing, spec, selected, layers):
+    method=spec.get("method")
+    body=selected[0]
+    if any(not s.isValid() or s.Volume()<=0 for s in selected):
+        raise ValueError("选定实体未通过几何有效性检查。")
+    if method in ("views","section"):
+        if method=="section" and not spec.get("section"):
+            raise ValueError("请提供已确认的剖切轴、坐标及依据。")
+        assembly=cq.Compound.makeCompound(selected) if len(selected)>1 else body
+        info=draw_views(drawing,assembly,layers,spec.get("section") if method=="section" else None)
+        info["pieces_per_instance"]=1
+        return info
+    if method not in ("profile","sleeve","cap"):
+        raise ValueError("method 只支持 profile、sleeve、cap、views、section。")
+    if len(selected)>1:
+        if not str(spec.get("group_basis") or "").strip():
+            raise ValueError("多实体共用一件图纸时请记录材质、楞向和关键特征一致的 group_basis。")
+        for other in selected[1:]:
+            aligned=other.translate(body.Center()-other.Center())
+            if discrepancy(body,aligned)>max(1e-5,body.Volume()*1e-9):
+                raise ValueError("所选多个实体平移后形状或方向不同，应拆为独立部件图或分别核对。")
+    if method=="profile":
+        profile,info=constant_profile(body,spec)
+        info["size_mm"]=info["blank_size_mm"]=write_profile(drawing,profile,layers["CUT"])
+        info.update(pieces_per_instance=1,basis="从真实实体取外轮廓及内孔，按实测厚度拉伸并与原体作双向布尔差核对。")
+        return info
+    box=recognize_box(body)
+    if not box or box["kind"]!=method:
+        raise ValueError("实体与等厚矩形围框/盖模板的完整几何不符；改用多视或经复核的手工展开。")
+    if "thickness_mm" in spec and not math.isclose(finite(spec["thickness_mm"],"thickness_mm"),
+                                                   box["wall_mm"],rel_tol=1e-8,abs_tol=1e-5):
+        raise ValueError("给定板厚与模型实测壁厚不符，请确认版本及使用的展开依据。")
+    process=spec.get("process",{})
+    if not isinstance(process,dict):
+        raise ValueError("process 必须是工艺参数对象。")
+    points,folds,info=blank(box,process)
+    write_blank(drawing,points,folds,layers)
+    info["size_mm"]=info["blank_size_mm"]
+    return info
+
+
+def prepare_geometry(step_path, job, out_dxf):
+    """Write each selected packaging part at its own (0,0) on P<n>_* layers.
+
+    STEP solid_indices are one-based and use the order returned by inventory().
+    quantity is the total number of depicted blanks or assemblies per packing set.
+    All dimensions and section coordinates are in mm. Explicit root-level
+    step_sha256 (optional) binds the reviewed selection to the model revision.
+    """
+    step, target=Path(step_path),Path(out_dxf)
+    if target.suffix.lower()!=".dxf" or step.resolve()==target.resolve():
+        raise ValueError("输出必须是独立的 DXF 文件。")
+    identity=digest(step)
+    if job.get("step_sha256") and str(job["step_sha256"]).lower()!=identity:
+        raise ValueError("STEP 校验值与已选件版本不一致。")
+    solids=load_step(step)
+    specs=job.get("parts")
+    if not isinstance(specs,list) or not specs:
+        raise ValueError("先按 inventory 结果选取明确的包装件。")
+    drawing=DxfDocument()
+    drawing.document.units=4
+    drawing.document.linetypes.new("FOLD_DASH",dxfattribs={"description":"Crease","pattern":[6,4,-2]})
+    parts,used,ids=[],set(),set()
+    for n,spec in enumerate(specs,1):
+        if not isinstance(spec,dict):
+            raise ValueError("每个部件必须单独给出选件记录。")
+        pid=spec.get("id",f"P{n}")
+        if not isinstance(pid,str) or not pid.strip() or pid in ids:
+            raise ValueError("部件 id 为空或重复。")
+        ids.add(pid)
+        if spec.get("role")!="packaging":
+            raise ValueError(f"{pid} 未明确声明 role=packaging；请将产品及未核身份实体移出 parts。")
+        indices=spec.get("solid_indices")
+        if (not isinstance(indices,list) or not indices or
+                any(type(i) is not int or not 1<=i<=len(solids) for i in indices) or len(indices)!=len(set(indices))):
+            raise ValueError(f"{pid} 的 solid_indices 需为不重复的 1 至 {len(solids)} 的实体编号。")
+        if used.intersection(indices):
+            raise ValueError(f"{pid} 引用了其他部件已使用的实体。")
+        used.update(indices)
+        prefix=f"P{n}"
+        layers={role:f"{prefix}_{role}" for role in ("CUT","FOLD","VIEW","HIDDEN","SECTION","NOTES")}
+        for role,layer in layers.items():
+            style="FOLD_DASH" if role in ("FOLD","HIDDEN") else "CONTINUOUS"
+            drawing.add_layer(layer,color=8 if role=="HIDDEN" else 7,linetype=style)
+        try:
+            info=draw_part(drawing,spec,[solids[i-1] for i in indices],layers)
+        except ValueError as exc:
+            raise ValueError(f"{pid} ({spec.get('name') or pid}): {exc}") from exc
+        method=spec["method"]
+        assembly=method in ("views","section")
+        folded=method in ("sleeve","cap")
+        default_count=1 if assembly else len(indices)*info["pieces_per_instance"]
+        quantity=spec.get("quantity",default_count)
+        if type(quantity) is not int or quantity<=0:
+            raise ValueError(f"{pid} 的 quantity 必须是实际正整数件数。")
+        warnings=[]
+        if folded and not(info["template_confirmed"] and info["compensation_recorded"]):
+            warnings.append("纸箱展开仍属方案；请确认工艺来源、最终压线间距及侧舌或箱片高度。")
+        if assembly:
+            warnings.append("该图描述组件/零件的成型几何；刀路、分层加工和粘合应另行核对。")
+        if quantity!=default_count and not spec.get("quantity_basis"):
+            warnings.append(f"填报数量 {quantity} 与选中实体按模板计数 {default_count} 不同，请复核每套用量。")
+        info.update(id=pid,kind=method,method=method,layer_prefix=prefix,layers=layers,
+                    source_solids=indices,solid=indices[0],name=spec.get("name",pid),
+                    material=spec.get("material",""),quantity=quantity,notes=spec.get("notes",""),
+                    origin_mm=[0.,0.],geometry_basis=info["basis"],warnings=warnings)
+        for key in ("machine_size_mm","nominal_size_mm","dimensions","quantity_basis","group_basis"):
+            if key in spec:
+                info[key]=spec[key]
+        parts.append(info)
+    if digest(step)!=identity:
+        raise ValueError("读取过程中 STEP 已变更，请重新确认实体编号。")
+    target.parent.mkdir(parents=True,exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as work:
+        candidate=Path(work)/"parts.dxf"
+        drawing.document.saveas(candidate)
+        check=ezdxf.readfile(candidate)
+        audit=check.audit()
+        if audit.errors or audit.fixes or check.units!=4 or not len(check.modelspace()):
+            raise ValueError("分件 DXF 回读失败。")
+        os.replace(candidate,target)
+    return {"schema_version":1,"units":"mm","step_sha256":identity,"solid_count":len(solids),
+            "total_solids":len(solids),"parts":parts,"unselected":sorted(set(range(1,len(solids)+1))-used),
+            "machine_release":False}
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("step",type=Path)
+    parser.add_argument("job",type=Path,nargs="?")
+    parser.add_argument("output_dxf",type=Path,nargs="?")
+    parser.add_argument("--inventory",action="store_true",help="List one-based solid IDs and their bounds.")
+    parser.add_argument("--report",type=Path)
+    args=parser.parse_args()
+    paths=[p.resolve() for p in (args.step,args.job,args.output_dxf,args.report) if p is not None]
+    if len(paths)!=len(set(paths)):
+        parser.error("输入 STEP、参数、输出 DXF 和报告应是不同文件。")
+    if args.inventory:
+        if args.job or args.output_dxf:
+            parser.error("--inventory accepts only the input STEP and optional --report.")
+        result=inventory(args.step)
+    else:
+        if not args.job or not args.output_dxf:
+            parser.error("Supply the job JSON and output DXF, or use --inventory.")
+        result=prepare_geometry(args.step,json.loads(args.job.read_text(encoding="utf-8-sig")),args.output_dxf)
+    serialized=json.dumps(result,indent=2,ensure_ascii=False)
+    if args.report:
+        args.report.parent.mkdir(parents=True,exist_ok=True)
+        args.report.write_text(serialized,encoding="utf-8")
+    else:
+        print(serialized)
+
+
+if __name__=="__main__":
+    main()

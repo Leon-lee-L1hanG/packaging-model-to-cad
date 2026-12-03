@@ -1,0 +1,507 @@
+"""Compose editable model-space shop drawing sheets from reviewed, per-part DXF geometry."""
+import argparse
+from collections import Counter
+import json
+import math
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unicodedata
+
+import ezdxf
+from ezdxf import bbox, zoom
+from ezdxf.enums import TextEntityAlignment
+from ezdxf.math import BoundingBox, Matrix44, Vec2
+
+from drafting_linework import prepare_paths
+from drafting_features import aligned_endpoint, arc_angle, axis_key, check_point, derived, snap_points
+
+
+def data(value):
+    if isinstance(value, (str, Path)):
+        return json.loads(Path(value).read_text(encoding="utf-8-sig"))
+    return value
+
+
+def fmt(v):
+    return f"{float(v):.1f}".rstrip("0").rstrip(".")
+
+
+def size_text(values):
+    return " × ".join(fmt(x) for x in values) + " mm"
+
+
+def as_lines(value):
+    if not value:
+        return []
+    if isinstance(value, (tuple, list)):
+        return [s for v in value for s in as_lines(v)]
+    return str(value).splitlines()
+
+
+def wrapped(lines, limit):
+    out = []
+    for line in lines:
+        row, width = "", 0.
+        for char in line:
+            advance = 1.05 if unicodedata.east_asian_width(char) in ("F","W") else .72
+            if width + advance > limit and row:
+                out.append(row)
+                row, width = "", 0.
+            row += char
+            width += advance
+        out.append(row)
+    return out
+
+
+def plain_text(space, s, point, h, layer, align=TextEntityAlignment.LEFT):
+    e = space.add_text(s, dxfattribs={"style":"SHEET_TEXT","layer":layer,"height":h,"color":7})
+    e.set_placement(point, align=align)
+    return e
+
+
+def layer(doc, name, role):
+    if name in doc.layers:
+        return
+    doc.layers.new(name, dxfattribs={"color":8 if role=="HIDDEN" else 7,
+                   "linetype":"SHEET_DASH" if role in ("FOLD","HIDDEN") else "CONTINUOUS"})
+
+
+def clone(space, entity, name):
+    e = entity.copy()
+    e.dxf.layer = name
+    e.dxf.color = 256
+    for attr in ("true_color","linetype","ltscale","lineweight"):
+        if e.dxf.is_supported(attr):
+            e.dxf.discard(attr)
+    if e.dxftype() in ("TEXT","MTEXT"):
+        e.dxf.style = "SHEET_TEXT"
+    space.add_entity(e)
+    return e
+
+
+def draw_frame(space, x, w, h, labels):
+    """A-series landscape double border and an empty lower-right five-row title table."""
+    color = {"layer":"FRAME","color":7}
+    def line(a,b):
+        space.add_line(a,b,dxfattribs=color)
+    margin = h*.048
+    left, right = x+margin, x+w-margin
+    low, high = margin, h-margin
+    for lx,ly,rx,ry in [(x,0,x+w,h),(left,low,right,high)]:
+        for a,b in [((lx,ly),(rx,ly)),((rx,ly),(rx,ry)),((rx,ry),(lx,ry)),((lx,ry),(lx,ly))]:
+            line(a,b)
+    tw, th = .475*w, .142*h
+    x0, y0 = right-tw, low
+    def pt(u,v):
+        return (x0+u*tw, y0+v*th)
+    # The bottom and right are shared inner-border lines, not duplicate strokes.
+    line(pt(0,0),pt(0,1)); line(pt(0,1),pt(1,1))
+    for v in (.2,.4,.6):
+        line(pt(0,v),pt(1,v))
+    line(pt(0,.8),pt(.65,.8))
+    for u,lo,hi in [( .16,0,1),(.65,0,1),(.78,0,.6),(.40,0,.4),(.51,0,.4)]:
+        line(pt(u,lo),pt(u,hi))
+    # An empty grid is directly editable even without the optional field labels.
+    fields = [(0,.8,"图名"),(0,.6,"图号"),(0,.4,"材料"),(.65,.4,"版本"),
+              (0,.2,"设计"),(.40,.2,"复核"),(.65,.2,"日期"),
+              (0,0,"比例"),(.40,0,"单位"),(.65,0,"页次")]
+    if labels:
+        for u,v,field in fields:
+            plain_text(space,field,pt(u+.012,v+.067),th*.073,"FRAME")
+    return [x0,y0,right,y0+th]
+
+
+def dimension_style(h):
+    return {"dimscale":1,"dimlfac":1,"dimdec":1,"dimzin":8,"dimrnd":1e-6,"dimdsep":46,
+            "dimclrd":1,"dimclre":1,"dimclrt":7,"dimtxt":h,"dimtxsty":"SHEET_TEXT",
+            "dimasz":.42*h,"dimgap":.22*h,"dimexo":.16*h,"dimexe":.25*h,
+            "dimtad":1,"dimtih":0,"dimtoh":0,"dimblk":"","dimtsz":0}
+
+
+def finish_dimension(d, h):
+    d.render()
+    for e in d.dimension.get_geometry_block():
+        e.dxf.color = 7 if e.dxftype() in ("MTEXT","TEXT") else 1
+        e.dxf.discard("true_color")
+    return d.dimension
+
+
+def linear(space, p1, p2, dtype, side, row, ext, h):
+    is_x = dtype == "x"
+    distance = abs(p2[0]-p1[0]) if is_x else abs(p2[1]-p1[1])
+    if distance <= 1e-7:
+        raise ValueError(f"{dtype} 标注的两条尺寸界线重合。")
+    level = row * 3.8*h
+    edge = {"bottom":ext.extmin.y-level,"top":ext.extmax.y+level,
+            "right":ext.extmax.x+level,"left":ext.extmin.x-level}[side]
+    base = (p1[0],edge) if is_x else (edge,p1[1])
+    d = space.add_linear_dim(base,p1,p2,angle=0 if is_x else 90,dimstyle="Standard",
+                             override=dimension_style(h),dxfattribs={"layer":"DIM","color":1})
+    narrow = distance < h*(1.4+.66*len(fmt(distance)))
+    if narrow:
+        offset = h*(1.5+.5*len(fmt(distance)))
+        text = (max(p1[0],p2[0])+offset,edge+.9*h) if is_x else (edge-.9*h,max(p1[1],p2[1])+offset)
+        d.set_location(text,leader=False)
+    result = finish_dimension(d, h)
+    if narrow:
+        block = result.get_geometry_block()
+        limits = bbox.extents(block.query("MTEXT TEXT"))
+        # Extend the existing line under the outside numeral, keeping it associated with its slot.
+        if limits.has_data:
+            along = 0 if is_x else 1
+            start = max(p1[along],p2[along])
+            for e in block.query("LINE"):
+                a,b = e.dxf.start,e.dxf.end
+                if abs(a[1-along]-edge)<1e-6 and abs(b[1-along]-edge)<1e-6:
+                    start=max(start,a[along],b[along])
+            end = limits.extmax[along]+h*.2
+            if end>start:
+                p,q=((start,edge),(end,edge)) if is_x else ((edge,start),(edge,end))
+                block.add_line(p,q,dxfattribs={"layer":"DIM","color":1})
+    return result
+
+
+def add_dimensions(space, specs, geometry, ext, h, flat, features):
+    result = []
+    used = Counter()
+    chains={}
+    details=[]
+    specs=list(specs)
+    for s in specs:
+        if s["type"] in ("x","y"):
+            check_point(s["p1"],geometry)
+            check_point(s["p2"],geometry)
+        elif s["type"]=="aligned":
+            aligned_endpoint(s["p1"],geometry)
+            aligned_endpoint(s["p2"],geometry)
+        elif s["type"] not in ("diameter","radius"):
+            raise ValueError(f"不支持的原生尺寸类型 {s['type']}")
+    seen={axis_key(s) for s in specs}
+    for s in features:
+        key=axis_key(s)
+        if key not in seen:
+            specs.append(s)
+            seen.add(key)
+    attr = {"layer":"DIM","color":1}
+    for definition in specs:
+        dtype = definition["type"]
+        details.append(definition.get("feature","manual"))
+        if dtype=="aligned":
+            a,b=Vec2(definition["p1"]),Vec2(definition["p2"])
+            offset=float(definition["offset_mm"])
+            if a.distance(b)<1e-6 or not math.isfinite(offset) or abs(offset)<1e-6:
+                raise ValueError("斜向标注的两端须不同，偏置 offset_mm 须为非零有限毫米值。")
+            d=space.add_aligned_dim(a,b,offset,dimstyle="Standard",override=dimension_style(h),dxfattribs=attr)
+            # ezdxf constructs a rotated linear by default. Set DXF's true aligned
+            # subclass so edits preserve endpoint distance rather than a fixed angle.
+            d.dimension.dxf.dimtype=(d.dimension.dxf.dimtype & ~15) | 1
+            result.append(finish_dimension(d,h))
+            continue
+        if dtype=="radius":
+            center=Vec2(definition["center"])
+            radius=definition.get("radius")
+            arcs=[e for e in geometry if e.dxftype()=="ARC"
+                  and Vec2(e.ocs().to_wcs(e.dxf.center)).distance(center)<1.e-5
+                  and (radius is None or abs(float(radius)-e.dxf.radius)<1.e-5)
+                  and arc_angle(e,definition.get("angle")) is not None]
+            if len(arcs)!=1:
+                raise ValueError("半径标注的中心、半径和方向未唯一指向实际圆弧。")
+            r=arcs[0].dxf.radius
+            angle=arc_angle(arcs[0],definition.get("angle"))
+            mark=center+Vec2.from_deg_angle(angle,r+2.3*h)
+            d=space.add_radius_dim(center,radius=r,location=mark,dimstyle="Standard",
+                                   override={**dimension_style(h),"dimtmove":1},dxfattribs=attr)
+            result.append(finish_dimension(d,h))
+            continue
+        if dtype == "diameter":
+            center = Vec2(definition["center"])
+            radius = definition.get("radius")
+            candidates = [c for c in geometry if c.dxftype()=="CIRCLE"
+                          and Vec2(c.ocs().to_wcs(c.dxf.center)).distance(center)<1e-5
+                          and (radius is None or abs(c.dxf.radius-float(radius))<1e-5)]
+            if len(candidates)!=1:
+                raise ValueError("孔径尺寸的中心/半径未唯一对应到本件的原生圆。")
+            d=space.add_diameter_dim(center,radius=candidates[0].dxf.radius,angle=float(definition.get("angle",45)),
+                    dimstyle="Standard",override=dimension_style(h),dxfattribs=attr)
+            result.append(finish_dimension(d,h))
+            continue
+        side = definition.get("side","bottom" if dtype=="x" else "right")
+        if (dtype,side) not in (("x","bottom"),("x","top"),("y","left"),("y","right")):
+            raise ValueError(f"不支持的标注方向 {dtype}/{side}")
+        chain=definition.get("chain")
+        row = definition.get("row",chains.get(chain,used[side]+1))
+        if not isinstance(row,int) or row<1:
+            raise ValueError("尺寸层级 row 须为从 1 开始的整数。")
+        used[side]=max(used[side],row)
+        if chain:
+            chains[chain]=row
+        local=definition.get("view_bounds")
+        dim_bounds=BoundingBox(local) if local else ext
+        result.append(linear(space,definition["p1"],definition["p2"],dtype,side,row,dim_bounds,h))
+    if flat:
+        x0,y0,x1,y1=ext.extmin.x,ext.extmin.y,ext.extmax.x,ext.extmax.y
+        result.append(linear(space,(x0,y0),(x1,y0),"x","bottom",used["bottom"]+1,ext,h))
+        result.append(linear(space,(x1,y0),(x1,y1),"y","right",used["right"]+1,ext,h))
+        details.extend(["overall_width","overall_height"])
+    return result, details
+
+
+def projection_dimensions(part, geometry, names):
+    """Measure individual visible projections; view origins are sheet positions, not measurements."""
+    result=[]
+    view_names={v.get("view","").lower() for v in part.get("views",[])}
+    for view in part.get("views",[]):
+        name=view.get("view","").lower()
+        axes={"front":[(0,"bottom","width"),(1,"left","height")],
+              "right":[(0,"bottom","depth")],
+              "section":[(0,"top","width"),(1,"right","height")],
+              "top":[] if "right" in view_names else [(1,"left","depth")]}.get(name,[])
+        if not axes:
+            continue
+        x,y=view["origin_mm"]
+        w,h=view["size_mm"]
+        if min(w,h)<=0:
+            raise ValueError(f"{name} 视图缺少可量取的轮廓。")
+        points=[]
+        region=BoundingBox()
+        for e in geometry:
+            if e.dxf.layer!=names.get("SECTION" if name=="section" else "VIEW"):
+                continue
+            b=bbox.extents([e])
+            if not b.has_data or not (x-1e-5<=b.center.x<=x+w+1e-5 and y-1e-5<=b.center.y<=y+h+1e-5):
+                continue
+            region.extend([b.extmin,b.extmax])
+            points.extend(snap_points(e))
+        if not region.has_data:
+            raise ValueError(f"{name} 在报告标记的位置没有实际视图几何。")
+        tol=max(.025,max(w,h)*1e-4)  # DXF spline bounding-box evaluator tolerance
+        if max(abs(region.extmin.x-x),abs(region.extmin.y-y),abs(region.size.x-w),abs(region.size.y-h))>tol:
+            raise ValueError(f"{name} 图上轮廓与单视图报告的原点/尺寸不一致。")
+        for axis,side,term in axes:
+            lo,hi=(x,x+w) if axis==0 else (y,y+h)
+            lower=[p for p in points if abs(p[axis]-lo)<1e-5]
+            upper=[p for p in points if abs(p[axis]-hi)<1e-5]
+            near=max if side in ("top","right") else min
+            if lower and upper:
+                p1,p2=[near(sidepoints,key=lambda p:p[1-axis]) for sidepoints in (lower,upper)]
+            else:
+                # Dimension the actual projected envelope, e.g. a spline's extremum.
+                # Keep unrelated projections out of both witnesses and placement.
+                rim=(y+h if side=="top" else y) if axis==0 else (x+w if side=="right" else x)
+                p1,p2=((lo,rim),(hi,rim)) if axis==0 else ((rim,lo),(rim,hi))
+            result.append({"type":"xy"[axis],"p1":list(p1),"p2":list(p2),"side":side,"row":1,
+                           "view_bounds":[[x,y,0],[x+w,y+h,0]],"feature":f"view_{name}_{term}"})
+    return result
+
+
+def sheet_notes(part, spec, method, ext, warnings):
+    flat = method not in ("views","projection","section")
+    formed = spec.get("formed_size_mm") or part.get("outside_mm")
+    values = []
+    if formed:
+        values.append("成型外形 " + size_text(formed))
+    if flat:
+        size = part.get("blank_size_mm") or [ext.size.x,ext.size.y]
+        if method in ("sleeve","cap"):
+            tag = "工艺展开" if part.get("template_confirmed") and part.get("compensation_recorded") else "名义展开"
+        else:
+            tag = "平面轮廓"
+        values.append(tag + " " + size_text(size))
+    else:
+        values.append("正交视图" if method in ("views","projection") else "截面参考")
+    th = part.get("thickness_mm") or part.get("wall_mm")
+    material = spec.get("material") or part.get("material") or "待填写"
+    if th:
+        material += "，厚 " + fmt(th) + " mm"
+    qty = part.get("quantity",spec.get("quantity"))
+    name = spec.get("name") or part.get("name") or part["id"]
+    lines = ["品名  "+name, "规格  "+"；".join(values),"材质  "+material,
+             "数量  "+(str(qty) if qty is not None else "待填写")]
+    details = (as_lines(spec.get("notes") or part.get("notes")) + as_lines(part.get("geometry_basis") or part.get("basis"))
+               + as_lines(part.get("process_basis")) + list(warnings))
+    if method in ("sleeve","cap") and part.get("template_confirmed") and part.get("compensation_recorded"):
+        details.append("已按所给工艺参数展开，实物打样待验证。")
+    if not flat:
+        details.append("视图仅用于形状核对；下料展开需另行确定。")
+    unique = list(dict.fromkeys(details))
+    lines += ["备注  "+(unique[0] if unique else "待填写")]+unique[1:]
+    return lines
+
+
+def label_overlap(dimensions):
+    text_bounds = [(d.dxf.handle,bbox.extents(d.get_geometry_block().query("MTEXT TEXT"))) for d in dimensions]
+    return [[a,b] for i,(a,one) in enumerate(text_bounds) for b,two in text_bounds[i+1:]
+            if one.has_data and two.has_data and min(one.extmax.x,two.extmax.x)-max(one.extmin.x,two.extmin.x)>1e-4
+            and min(one.extmax.y,two.extmax.y)-max(one.extmin.y,two.extmin.y)>1e-4]
+
+
+def dimension_line_collisions(dims, geometry, height):
+    """Test numeral envelopes against other dimension strokes and sheet geometry."""
+    from ezdxf.path import make_path
+
+    def intersects(a,b,box):
+        low,high=0.,1.
+        for i in (0,1):
+            # Ignore grazing of glyph extents by a tangential boundary.
+            left,right=box.extmin[i]+height*.035,box.extmax[i]-height*.035
+            if left>=right:
+                return False
+            step=b[i]-a[i]
+            if abs(step)<1e-12:
+                if a[i]<left or a[i]>right:
+                    return False
+            else:
+                t,u=sorted(((left-a[i])/step,(right-a[i])/step))
+                low,high=max(low,t),min(high,u)
+            if low>=high:
+                return False
+        return True
+
+    segments=[]
+    for e in geometry:
+        if e.dxftype()=="LINE":
+            segments.append((e.dxf.handle,e.dxf.start,e.dxf.end))
+        elif e.dxftype() in ("CIRCLE","ARC","ELLIPSE","SPLINE","LWPOLYLINE","POLYLINE"):
+            pts=list(make_path(e).flattening(max(.002,height*.015)))
+            segments.extend((e.dxf.handle,a,b) for a,b in zip(pts,pts[1:]))
+    for d in dims:
+        segments.extend((d.dxf.handle,e.dxf.start,e.dxf.end) for e in d.get_geometry_block().query("LINE"))
+    issues=[]
+    for d in dims:
+        bounds=bbox.extents(d.get_geometry_block().query("TEXT MTEXT"))
+        hits={str(handle) for handle,a,b in segments if handle!=d.dxf.handle and intersects(a,b,bounds)}
+        if hits:
+            issues.append({"dimension":d.dxf.handle,"intersecting_entities":sorted(hits)})
+    return issues
+
+
+def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
+    report, job = data(geometry_report),data(job)
+    source = ezdxf.readfile(geometry_dxf)
+    if source.units!=4 or str(report.get("units","mm")).lower()!="mm":
+        raise ValueError("几何图和报告均须以毫米为单位。")
+    doc = ezdxf.new("R2013")
+    doc.units = 4
+    doc.header["$MEASUREMENT"]=1
+    doc.styles.new("SHEET_TEXT", dxfattribs={"font":"simsun.ttc"})
+    doc.linetypes.new("SHEET_DASH",dxfattribs={"description":"Dashed","pattern":[4,2.8,-1.2]})
+    for name, aci in [("FRAME",7),("DIM",1),("INFO",7)]:
+        doc.layers.new(name,dxfattribs={"color":aci})
+    specs = {str(p["id"]):p for p in job.get("parts",[])}
+    geometry = {}
+    for e in source.modelspace():
+        geometry.setdefault(e.dxf.layer.upper(),[]).append(e)
+    sheets = []
+    space = doc.modelspace()
+    x = 0.
+    ids = set()
+    for part in report["parts"]:
+        key = str(part["id"])
+        if key in ids:
+            raise ValueError(f"{key} 重复的分件编号。")
+        ids.add(key)
+        spec = specs.get(key,{})
+        method = part.get("method") or part.get("kind","profile")
+        flat = method not in ("views","projection","section")
+        prefix = part.get("layer_prefix") or key
+        names = part.get("layers") or {s:prefix+"_"+s for s in ("CUT","FOLD","VIEW","HIDDEN","SECTION","NOTES")}
+        names = {r.upper():n for r,n in names.items()}
+        groups={r:geometry.get(n.upper(),[]) for r,n in names.items()}
+        drawn=[]
+        for role,name in names.items():
+            layer(doc,name,role)
+        strokes,curves,checks = prepare_paths(groups)
+        for role,a,b in strokes:
+            drawn.append(space.add_line(a,b,dxfattribs={"layer":names[role]}))
+        for role,e in curves:
+            drawn.append(clone(space,e,names[role]))
+        for role,entities in groups.items():
+            if role in ("CUT","FOLD"):
+                continue
+            for e in entities:
+                if e.dxftype() not in ("LINE","ARC","CIRCLE","ELLIPSE","SPLINE","LWPOLYLINE","POLYLINE","TEXT","MTEXT"):
+                    raise ValueError(f"{key} 视图/附注含未支持的图元 {e.dxftype()}")
+                drawn.append(clone(space,e,names[role]))
+        contour = [e for e in drawn if not flat or e.dxf.layer==names.get("CUT")]
+        ext=bbox.extents(contour)
+        if not ext.has_data or ext.size.x<1e-8 or ext.size.y<1e-8:
+            raise ValueError(f"{key} 缺少可排版的二维几何。")
+        h = max(2.5,min(23., max(ext.size.x,ext.size.y)/55))
+        if flat:
+            features = derived(drawn,names.get("CUT"),names.get("FOLD"),ext) if spec.get("auto_feature_dimensions",True) else []
+        else:
+            features = projection_dimensions(part,drawn,names)
+        dims, sources = add_dimensions(space,spec.get("dimensions",[]),drawn,ext,h,flat,features)
+        warnings = as_lines(part.get("warnings"))
+        if checks["cut_nodes_with_degree_other_than_two"]:
+            warnings.append("刀线存在开口或分叉节点，需复核轮廓。")
+        collisions=label_overlap(dims)
+        if collisions:
+            warnings.append("存在尺寸文字重叠，需调整标注层级。")
+        line_conflicts=dimension_line_collisions(dims,drawn,h)
+        if line_conflicts:
+            warnings.append("有尺寸文字与图线相交，需复核标注位置。")
+        if method in ("sleeve","cap") and not (part.get("template_confirmed") and part.get("compensation_recorded")):
+            warnings.append("名义展开，折压补偿及接头工艺待核。")
+        drawn+=dims
+        for view in part.get("views",[]):
+            if "origin_mm" in view and "size_mm" in view and not groups.get("NOTES"):
+                vx,vy=view["origin_mm"]; vw,vh=view["size_mm"]
+                labelname=view.get("view") or view.get("name","")
+                labelname={"FRONT":"主视","TOP":"俯视","RIGHT":"右视","SECTION":"剖视"}.get(labelname.upper(),labelname)
+                if labelname:
+                    drawn.append(plain_text(space,labelname,(vx+vw/2,vy+vh+h*.33),h*.65,"INFO",TextEntityAlignment.CENTER))
+        body=bbox.extents(drawn)
+        words=wrapped(sheet_notes(part,spec,method,ext,warnings),25)
+        nh=h*.82
+        for i,s in enumerate(words):
+            drawn.append(plain_text(space,s,(body.extmax.x+3*h,body.extmax.y-nh*(1.2+1.9*i)),nh,"INFO"))
+        body=bbox.extents(drawn)
+        # Preserve a landscape paper ratio at a uniform drawing scale; enlarge for its actual content.
+        ratio = math.sqrt(2.)
+        height=max(body.size.x/(ratio-.096)+6*h, body.size.y/.74+7*h,30*h)
+        width=ratio*height
+        dx=x+.048*height+2*h-body.extmin.x
+        dy=.2*height+2*h-body.extmin.y
+        transform=Matrix44.translate(dx,dy,0)
+        for e in drawn:
+            e.transform(transform)
+        title=draw_frame(space,x,width,height,bool(job.get("title_labels",False)))
+        sheets.append({"id":key,"method":method,"source_solids":part.get("source_solids",[]),
+            "frame_mm":[x,0,x+width,height],"title_mm":title,"translation_mm":[dx,dy],
+            "dimension_values_mm":[d.get_measurement() for d in dims],"node_check":checks,
+            "dimension_sources":sources,
+            "dimension_text_collisions":collisions,"dimension_line_collisions":line_conflicts,"warnings":warnings})
+        x+=width+max(height*.06,10)
+    if not sheets:
+        raise ValueError("没有可排版的分件。")
+    zoom.extents(space,factor=1.03)
+    target=Path(out_dxf)
+    target.parent.mkdir(parents=True,exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as td:
+        path=Path(td)/"sheet.dxf"
+        doc.saveas(path)
+        reopened=ezdxf.readfile(path)
+        checked=reopened.audit()
+        if checked.errors or checked.fixes:
+            raise ValueError("排版 DXF 回读审计失败。")
+        expected=sum(len(s["dimension_values_mm"]) for s in sheets)
+        if len(reopened.modelspace().query("DIMENSION"))!=expected:
+            raise ValueError("原生尺寸回读数量不符。")
+        os.replace(path,target)
+    return {"units":"mm","sheets":sheets,"production_release":False,"native_dimensions":expected}
+
+
+if __name__=="__main__":
+    cli=argparse.ArgumentParser(description=__doc__)
+    for field in ("geometry_dxf","geometry_report","job","out_dxf"):
+        cli.add_argument(field,type=Path)
+    cli.add_argument("--report",type=Path)
+    args=cli.parse_args()
+    result=draft_sheets(args.geometry_dxf,args.geometry_report,args.job,args.out_dxf)
+    encoded=json.dumps(result,ensure_ascii=False,indent=2)
+    if args.report:
+        args.report.write_text(encoded,encoding="utf-8")
+    else:
+        print(encoded)
