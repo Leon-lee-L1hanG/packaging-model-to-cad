@@ -395,7 +395,7 @@ def local_radius_dimension(space, arc, specified, hole, geometry, previous, h):
     raise ValueError("圆弧周围放不下可读的半径尺寸，请调整视图或指定实际弧上的 angle。")
 
 
-def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
+def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, views=()):
     result,placements = [],[]
     used = Counter()
     chains={}
@@ -407,6 +407,18 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
     # Manual dimensions in a projection use that view's datums as well.
     view_rows=[s for s in features if s.get("view_bounds")]
     for s in specs:
+        if "view" in s:
+            target=next((v for v in views if v["view"]==s["view"]),None)
+            if target is None or s["type"] not in ("x","y"):
+                raise ValueError("视图局部线性标注须指定本件已有的视图名称和 x/y 类型。")
+            x,y=target["origin_mm"]
+            w,height=target["size_mm"]
+            for key in ("p1","p2"):
+                point=s[key]
+                if len(point)!=2 or not (0-1e-5<=point[0]<=w+1e-5 and 0-1e-5<=point[1]<=height+1e-5):
+                    raise ValueError("局部尺寸取点超出指定的投影或剖视图。")
+                s[key]=[point[0]+x,point[1]+y]
+            s.update(view_bounds=[[x,y,0],[x+w,y+height,0]],view_gap=view_gap(s["type"],target,views))
         if s.get("placement","outside") not in ("inside","outside"):
             raise ValueError("placement 应为 inside 或 outside。")
         if s["type"] in ("x","y"):
@@ -538,6 +550,20 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
     return result, details, placements
 
 
+def view_gap(axis_type,view,views):
+    x,y=view["origin_mm"]
+    w,h=view["size_mm"]
+    gaps=[]
+    for other in views:
+        ox,oy=other["origin_mm"]
+        ow,oh=other["size_mm"]
+        if axis_type=="x" and min(x+w,ox+ow)>max(x,ox) and oy+oh<y:
+            gaps.append(y-(oy+oh))
+        if axis_type=="y" and min(y+h,oy+oh)>max(y,oy) and ox>x+w:
+            gaps.append(ox-(x+w))
+    return min(gaps,default=None)
+
+
 def projection_dimensions(part, geometry, names):
     """Measure individual visible projections; view origins are sheet positions, not measurements."""
     result=[]
@@ -584,15 +610,7 @@ def projection_dimensions(part, geometry, names):
                 rim=(y+h if side=="top" else y) if axis==0 else (x+w if side=="right" else x)
                 p1,p2=((lo,rim),(hi,rim)) if axis==0 else ((rim,lo),(rim,hi))
             # Keep the dimension on this view's own side of the corridor.
-            gaps=[]
-            for other in part.get("views",[]):
-                ox,oy=other["origin_mm"]
-                ow,oh=other["size_mm"]
-                if axis==0 and min(x+w,ox+ow)>max(x,ox) and oy+oh<y:
-                    gaps.append(y-(oy+oh))
-                if axis==1 and min(y+h,oy+oh)>max(y,oy) and ox>x+w:
-                    gaps.append(ox-(x+w))
-            spec={"type":"xy"[axis],"p1":list(p1),"p2":list(p2),"side":side,"row":1,"view_gap":min(gaps,default=None),
+            spec={"type":"xy"[axis],"p1":list(p1),"p2":list(p2),"side":side,"row":1,"view_gap":view_gap("xy"[axis],view,part.get("views",[])),
                   "view_bounds":[[x,y,0],[x+w,y+h,0]],"feature":f"view_{name}_{term}"}
             if name=="section":
                 # A section is contained in the solid. If it spans the complete
@@ -764,6 +782,9 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
                 vx,vy=view["origin_mm"]; vw,vh=view["size_mm"]
                 labelname=view.get("view") or view.get("name","")
                 labelname={"FRONT":"主视","TOP":"俯视","RIGHT":"右视","SECTION":"剖视"}.get(labelname.upper(),labelname)
+                if labelname=="剖视" and "offset_from_min_mm" in view:
+                    datum={"x":"左端","y":"前端","z":"底面"}[view["axis"]]
+                    labelname=f"剖视（距{datum} {fmt(view['offset_from_min_mm'])} mm）"
                 if labelname:
                     view_labels.append(plain_text(space,labelname,(vx+vw/2,vy+vh+h*.33),h*.65,"INFO",TextEntityAlignment.CENTER))
         # Use the finished frame as the paper scale. A large flat and a small
@@ -771,7 +792,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         paper_text=4.5
         dim_h=1.55*h
         for attempt in range(12):
-            dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),drawn,ext,dim_h,flat,features,openings)
+            dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),drawn,ext,dim_h,flat,features,openings,part.get("views",[]))
             collisions=label_overlap(dims)
             line_conflicts=dimension_line_collisions(dims,drawn,dim_h)
             warnings=list(part_warnings)

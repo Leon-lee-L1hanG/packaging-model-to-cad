@@ -1,5 +1,7 @@
 # 为自己的模型填写作业单
 
+装配中若有独立的壳或曲面，`inspect` 和 `prepare-attachment` 会在 `reference_shapes` 中逐个列出编号、拓扑和装配坐标包围盒。将这些位置与原生装配树及有效包装件对照：属于被包装产品的参考面可排除，在作业单的 `reference_exclusions` 写明每个编号及理由，例如 `{"1":"该开放面位于已排除的产品门锁组件内"}`。实体编号独立从 1 开始。若某个面可能就是需要制作的片件，应先取得其厚度或相应实体，再给该件出制造图。出图报告保留逐个排除的依据。
+
 参考 [examples/job.json](../examples/job.json)。从同一份 STEP 的 `inspect` 输出复制 `step_sha256`。每条 `parts` 记录使用唯一的 `id`、`role: "packaging"`、从 1 开始的 `solid_indices`、`name` 和 `method`。未选实体由报告列出。可附 `material`、`notes`、`quantity` 和 `quantity_basis`。多块相同平板共用一框时须给 `group_basis` 并确认方向、内孔、材料及加工正反面。
 
 | method | 用途 | 应提供的依据 |
@@ -10,7 +12,11 @@
 | views | 成型件或组件的第三角法正投影 | 使用装配坐标。多实体选择会给出一套组件的主、俯、右视图。可见边与隐藏边分层。 |
 | section | 三视图并附准确平面截面 | 给 `section.axis`（x/y/z）、装配坐标 `coordinate_mm`、选择理由 `basis` 和 `confirmed: true`。剖切线应穿过待说明的腔、台阶或盲槽。 |
 
+装配位置总览可在 `views` 或 `section` 行设 `"assembly_reference":true`。同一包装实体可在总览出现，再在自己的零件图出现。总览作为成型参考视图，不参与机用路径输出；实体在两张加工件图之间重复仍会报错。
+
 围框和盖的绝对跨度与调整量按同一对面板顺序给出，两者择一。依据当前模型核对程序报告中的 `outside_mm`、`midplane_mm`、`applied_panel_spans_mm` 及实际尺寸。工艺有来源时，把来源写入 `process.basis` 并用 `confirmed` 表示该来源是否已确认。分件数与模型实例不同，须说明每套实际用量。
+
+同一护角等成型件在装配内转向安装时，可以在 `views` 或 `section` 指定 `representative_rotations_z_deg`。每个数是将对应实体绕装配 Z 轴转到第一件朝向的角度，首项为 0；同时写明 `group_basis`。程序旋转并平移后逐个进行完整双向实体差核对，成功时只绘第一件、用量包含列出的所有实例。保留角度和各件差值，超过容差即停止归并。没有该字段时继续按装配位置出组合视图。
 
 ## 局部标注与排版
 
@@ -30,6 +36,8 @@ python scripts/model_geometry.py scene.step job.json work/parts.dxf --report wor
 | radius | 用 `center`、`radius` 选择真实圆弧，`angle` 为与水平轴的角度，取该弧实际覆盖的方向。 |
 
 排版后坐标已平移，回到源零件时减去报告中的 `translation_mm`。
+
+对成型件的孔槽或台阶，线性标注可指定 `"view":"front"`、`"top"`、`"right"` 或 `"section"`。此时 `p1` 和 `p2` 均以所选单视图左下角为原点，必须命中真实图线；这样剖面尺寸随该视图布局一起移动。未指定 `view` 时沿用整件视图组坐标。
 
 半径尺寸的箭头取真实圆弧上的点，文字在弧旁短引出。尺寸文字按图框的最终大小计算，报告的 `dimension_text_height_mm` 是模型空间字高，`dimension_paper_height_mm` 是按 A4 横向图框换算的纸面字高。
 

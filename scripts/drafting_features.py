@@ -127,8 +127,9 @@ def derived(geometry, cut_layer, fold_layer, ext):
         for _,p in sorted(crease_positions.items()):
             add(axis,previous,p,side,"fold_position")
             previous=p
-    # In the local (u,v) basis the slot floor is horizontal. Two uninterrupted
-    # sidewalls must reach an opening in an extreme edge, with material on both sides.
+    # In the local (u,v) basis the slot floor is horizontal. Both walls must
+    # connect to the outer edge directly or through matching entry bevels.
+    diagonals=[(a,b) for a,b in seg if abs(a.x-b.x)>TOL and abs(a.y-b.y)>TOL]
     for width_axis in (0,1):
         deep_axis=1-width_axis
         along=[(a,b) for a,b in seg if abs(a[deep_axis]-b[deep_axis])<TOL]
@@ -154,7 +155,28 @@ def derived(geometry, cut_layer, fold_layer, ext):
                 if p<=reach+TOL and q>reach:
                     reach=q
             return reach>=hi-TOL
+        def slot_entry(corner, edge, outward, edge_intervals):
+            """Find a continuous wall and its actual entry on the outside edge."""
+            u, floor = corner[width_axis], corner[deep_axis]
+            ends = [interval[1 if outward == -1 else 0] for interval in edge_intervals]
+            def at_boundary(position):
+                return any(abs(end-position)<TOL for end in ends)
+            if at_boundary(u) and wall_reaches(u,*sorted((floor,edge))):
+                p=list(corner)
+                p[deep_axis]=edge
+                return p,p
+            matches=[]
+            for a,b in diagonals:
+                lip,shoulder=sorted((a,b),key=lambda point:abs(point[deep_axis]-edge))
+                if (abs(lip[deep_axis]-edge)>=TOL or abs(shoulder[width_axis]-u)>=TOL
+                        or outward*(lip[width_axis]-u)<=TOL or not at_boundary(lip[width_axis])):
+                    continue
+                v=shoulder[deep_axis]
+                if min(floor,edge)+TOL<v<max(floor,edge)-TOL and wall_reaches(u,*sorted((v,floor))):
+                    matches.append((list(lip),list(shoulder)))
+            return matches[0] if len(matches)==1 else None
         used_depth=set()
+        used_bevels=set()
         openings={}
         centered_floors={}
         for a,b in along:
@@ -167,22 +189,29 @@ def derived(geometry, cut_layer, fold_layer, ext):
                 edge_intervals=[sorted([p[width_axis],q[width_axis]]) for p,q in along
                                 if abs(p[deep_axis]-edge)<TOL]
                 x,y=low[width_axis],high[width_axis]
-                if not any(abs(end-x)<TOL for start,end in edge_intervals) or not any(
-                        abs(start-y)<TOL for start,end in edge_intervals):
+                left=slot_entry(low,edge,-1,edge_intervals)
+                right=slot_entry(high,edge,1,edge_intervals)
+                if not left or not right:
                     continue
-                if any(min(end,y)-max(start,x)>TOL for start,end in edge_intervals):
+                lip0,p=left
+                lip1,q=right
+                if any(min(end,lip1[width_axis])-max(start,lip0[width_axis])>TOL for start,end in edge_intervals):
                     continue
-                v0,v1=sorted([edge,floor])
-                if not all(wall_reaches(u,v0,v1) for u in [x,y]):
+                run=x-lip0[width_axis]
+                if abs(run-(lip1[width_axis]-y))>TOL or abs(p[deep_axis]-q[deep_axis])>TOL:
+                    # Mixed/asymmetric entries require their own dimensioning plan.
                     continue
-                p=[0.,0.]; q=[0.,0.]
-                p[width_axis],q[width_axis]=x,y
-                p[deep_axis]=q[deep_axis]=edge
+                if run>TOL:
+                    bevel=(side,round(run,5),round(abs(p[deep_axis]-edge),5))
+                    if bevel not in used_bevels:
+                        add(width_axis,lip0,p,side,"slot_chamfer_run")
+                        add(deep_axis,lip0,p,"left" if deep_axis==1 else "bottom","slot_chamfer_rise")
+                        used_bevels.add(bevel)
                 openings.setdefault((edge,side),[]).append((p,q))
                 centered_floors.setdefault(round((x+y)/2,5),{}).setdefault(edge,set()).add(round(floor,5))
-                depth_key=(side,round(v1-v0,5))
+                depth_key=(side,round(abs(edge-floor),5))
                 if depth_key not in used_depth:
-                    add(deep_axis,low,p,"left" if deep_axis==1 else "bottom","slot_depth")
+                    add(deep_axis,low,lip0,"left" if deep_axis==1 else "bottom","slot_depth")
                     used_depth.add(depth_key)
         # A crease that joins the midpoints of two opposed slot floors is
         # already located by their widths and edge chain (e.g. a four-slot lid).

@@ -307,12 +307,13 @@ def draw_views(drawing, shape, layers, section=None):
         put_edges(drawing,sections.Edges(),layers["SECTION"],(x-box.xmin,y-box.ymin,-box.zmin))
         placed.append({"view":"section","origin_mm":[x,y],"size_mm":[box.xlen,box.ylen],
                        "axis":axis,"coordinate_mm":coordinate,"basis":section["basis"],
+                       "offset_from_min_mm":coordinate-getattr(bb,axis+"min"),
                        "section_faces":len(faces),"area_mm2":sum(f.Area() for f in faces)})
     size=[max(row["origin_mm"][i]+row["size_mm"][i] for row in placed) for i in (0,1)]
     return {"views":placed,"size_mm":size,"basis":"沿源装配坐标作第三角法正交投影，剖视按指定位置求精确平面交集。"}
 
 
-def load_step(path):
+def load_step(path, reference_shapes=None):
     reader=STEPControl_Reader()
     if reader.ReadFile(str(path))!=IFSelect_RetDone:
         raise ValueError("STEP 无法读取。")
@@ -331,7 +332,11 @@ def load_step(path):
             for child in shape:
                 check_shape(child)
         elif typ!="Solid":
-            raise ValueError(f"STEP 含独立的 {typ}；请在原 CAD 中选取实体导出。")
+            if reference_shapes is None:
+                raise ValueError(f"STEP 含独立的 {typ}；请先 inspect 并核对独立参考几何。")
+            b=shape.BoundingBox()
+            reference_shapes.append({"reference_index":len(reference_shapes)+1,"topology":typ,
+                                     "bbox_mm":[b.xmin,b.ymin,b.zmin,b.xmax,b.ymax,b.zmax]})
     check_shape(root)
     solids=root.Solids()
     if not solids:
@@ -349,13 +354,17 @@ def digest(path):
 
 def inventory(step_path):
     step=Path(step_path)
-    solids=load_step(step)
+    references=[]
+    solids=load_step(step,references)
     entries=[]
     for i,s in enumerate(solids,1):
         b=s.BoundingBox()
         entries.append({"solid_index":i,"bbox_mm":[b.xmin,b.ymin,b.zmin,b.xmax,b.ymax,b.zmax],
                         "volume_mm3":s.Volume(),"valid":s.isValid()})
-    return {"step_sha256":digest(step),"units":"mm","solids":entries}
+    result={"step_sha256":digest(step),"units":"mm","solids":entries}
+    if references:
+        result["reference_shapes"]=references
+    return result
 
 
 def draw_part(drawing, spec, selected, layers):
@@ -363,11 +372,29 @@ def draw_part(drawing, spec, selected, layers):
     body=selected[0]
     if any(not s.isValid() or s.Volume()<=0 for s in selected):
         raise ValueError("选定实体未通过几何有效性检查。")
+    rotations=spec.get("representative_rotations_z_deg")
+    if rotations is not None and method not in ("views","section"):
+        raise ValueError("代表件旋转归并仅用于 views 或 section。")
     if method in ("views","section"):
         if method=="section" and not spec.get("section"):
             raise ValueError("请提供已确认的剖切轴、坐标及依据。")
-        assembly=cq.Compound.makeCompound(selected) if len(selected)>1 else body
+        residuals=[]
+        if rotations is not None:
+            if (not isinstance(rotations,list) or len(rotations)!=len(selected) or not rotations or
+                    any(type(a) not in (int,float) or not math.isfinite(a) for a in rotations) or
+                    rotations[0]!=0 or not str(spec.get("group_basis") or "").strip()):
+                raise ValueError("代表件须填写归并依据及逐实例绕 Z 轴旋转角，首件为 0 度。")
+            for instance,angle in zip(selected,rotations):
+                rotated=instance.rotate((0,0,0),(0,0,1),angle) if angle else instance
+                aligned=rotated.translate(body.Center()-rotated.Center())
+                delta=discrepancy(body,aligned)
+                if delta>max(1e-5,body.Volume()*1e-9):
+                    raise ValueError("按指定刚体旋转和平移后，实例与代表件的实体不一致，须分图。")
+                residuals.append(delta)
+        assembly=body if len(selected)==1 or rotations is not None else cq.Compound.makeCompound(selected)
         info=draw_views(drawing,assembly,layers,spec.get("section") if method=="section" else None)
+        if rotations is not None:
+            info.update(representative_rotations_z_deg=rotations,instance_residuals_mm3=residuals)
         info["pieces_per_instance"]=1
         return info
     if method not in ("profile","sleeve","cap"):
@@ -413,7 +440,15 @@ def prepare_geometry(step_path, job, out_dxf):
     identity=digest(step)
     if job.get("step_sha256") and str(job["step_sha256"]).lower()!=identity:
         raise ValueError("STEP 校验值与已选件版本不一致。")
-    solids=load_step(step)
+    references=[]
+    solids=load_step(step,references)
+    exclusions=job.get("reference_exclusions",{})
+    if (not isinstance(exclusions,dict) or
+            set(exclusions)!={str(r["reference_index"]) for r in references} or
+            any(not isinstance(reason,str) or not reason.strip() for reason in exclusions.values())):
+        raise ValueError("请按 inspect 的 reference_shapes 逐个核对独立几何，在 reference_exclusions 填写每个编号及排除依据。")
+    if references and not job.get("step_sha256"):
+        raise ValueError("含独立参考几何的作业须绑定 inspect 的 step_sha256。")
     specs=job.get("parts")
     if not isinstance(specs,list) or not specs:
         raise ValueError("先按 inventory 结果选取明确的包装件。")
@@ -421,6 +456,7 @@ def prepare_geometry(step_path, job, out_dxf):
     drawing.document.units=4
     drawing.document.linetypes.new("FOLD_DASH",dxfattribs={"description":"Crease","pattern":[6,4,-2]})
     parts,used,ids=[],set(),set()
+    overview_solids=set()
     for n,spec in enumerate(specs,1):
         if not isinstance(spec,dict):
             raise ValueError("每个部件必须单独给出选件记录。")
@@ -434,9 +470,12 @@ def prepare_geometry(step_path, job, out_dxf):
         if (not isinstance(indices,list) or not indices or
                 any(type(i) is not int or not 1<=i<=len(solids) for i in indices) or len(indices)!=len(set(indices))):
             raise ValueError(f"{pid} 的 solid_indices 需为不重复的 1 至 {len(solids)} 的实体编号。")
-        if used.intersection(indices):
+        overview=spec.get("assembly_reference",False)
+        if type(overview) is not bool or (overview and spec.get("method") not in ("views","section")):
+            raise ValueError("assembly_reference 仅用于装配关系视图或剖视。")
+        if not overview and used.intersection(indices):
             raise ValueError(f"{pid} 引用了其他部件已使用的实体。")
-        used.update(indices)
+        (overview_solids if overview else used).update(indices)
         prefix=f"P{n}"
         layers={role:f"{prefix}_{role}" for role in ("CUT","FOLD","VIEW","HIDDEN","SECTION","NOTES")}
         for role,layer in layers.items():
@@ -449,7 +488,7 @@ def prepare_geometry(step_path, job, out_dxf):
         method=spec["method"]
         assembly=method in ("views","section")
         folded=method in ("sleeve","cap")
-        default_count=1 if assembly else len(indices)*info["pieces_per_instance"]
+        default_count=1 if assembly and "instance_residuals_mm3" not in info else len(indices)*info["pieces_per_instance"]
         quantity=spec.get("quantity",default_count)
         if type(quantity) is not int or quantity<=0:
             raise ValueError(f"{pid} 的 quantity 必须是实际正整数件数。")
@@ -464,7 +503,7 @@ def prepare_geometry(step_path, job, out_dxf):
                     source_solids=indices,solid=indices[0],name=spec.get("name",pid),
                     material=spec.get("material",""),quantity=quantity,notes=spec.get("notes",""),
                     origin_mm=[0.,0.],geometry_basis=info["basis"],warnings=warnings)
-        for key in ("machine_size_mm","nominal_size_mm","dimensions","quantity_basis","group_basis"):
+        for key in ("machine_size_mm","nominal_size_mm","dimensions","quantity_basis","group_basis","assembly_reference"):
             if key in spec:
                 info[key]=spec[key]
         parts.append(info)
@@ -479,9 +518,14 @@ def prepare_geometry(step_path, job, out_dxf):
         if audit.errors or audit.fixes or check.units!=4 or not len(check.modelspace()):
             raise ValueError("分件 DXF 回读失败。")
         os.replace(candidate,target)
-    return {"schema_version":1,"units":"mm","step_sha256":identity,"solid_count":len(solids),
-            "total_solids":len(solids),"parts":parts,"unselected":sorted(set(range(1,len(solids)+1))-used),
+    result={"schema_version":1,"units":"mm","step_sha256":identity,"solid_count":len(solids),
+            "total_solids":len(solids),"parts":parts,"unselected":sorted(set(range(1,len(solids)+1))-used-overview_solids),
             "machine_release":False}
+    if overview_solids:
+        result["assembly_reference_solids"]=sorted(overview_solids)
+    if references:
+        result["excluded_reference_shapes"]=[{**r,"reason":exclusions[str(r["reference_index"])]} for r in references]
+    return result
 
 
 def main():

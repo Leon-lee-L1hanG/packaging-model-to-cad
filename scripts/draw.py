@@ -87,7 +87,10 @@ def _export_ics_inventory(source, target):
 
 def export_ics(source, target):
     _, counts = _export_ics_inventory(source, target)
-    return {"step": str(target), "step_sha256": counts["step_sha256"], "solids": len(counts["solids"])}
+    result = {"step": str(target), "step_sha256": counts["step_sha256"], "solids": len(counts["solids"])}
+    if counts.get("reference_shapes"):
+        result["reference_shapes"] = counts["reference_shapes"]
+    return result
 
 
 def prepare_attachment(source, work_dir):
