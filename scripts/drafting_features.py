@@ -43,10 +43,15 @@ def check_point(p, geometry):
 def axis_key(spec):
     kind=spec["type"]
     if kind in ("diameter","radius"):
-        return (kind,*(round(x,5) for x in spec["center"]),
-                round(spec.get("radius",0),5) if kind=="radius" else None)
+        return (kind,spec["curve"].dxf.handle)
     if kind=="aligned":
-        return (kind,*sorted(tuple(round(x,5) for x in spec[p]) for p in ("p1","p2")))
+        a,b=spec["p1"],spec["p2"]
+        if abs(a[1]-b[1])<TOL:
+            kind="x"
+        elif abs(a[0]-b[0])<TOL:
+            kind="y"
+        else:
+            return (kind,*sorted(tuple(round(x,5) for x in spec[p]) for p in ("p1","p2")))
     axis=0 if kind=="x" else 1
     # Opposing slots can project onto the same measured interval. The
     # dimension nearest the displayed side serves both when they align.
@@ -84,6 +89,7 @@ def aligned_endpoint(p,geometry):
 def derived(geometry, cut_layer, fold_layer, ext):
     cut=[e for e in geometry if e.dxf.layer==cut_layer]
     fold=[e for e in geometry if e.dxf.layer==fold_layer and e.dxftype()=="LINE"]
+    creases=[(Vec2(e.dxf.start),Vec2(e.dxf.end)) for e in fold]
     anchors=[p for e in cut for p in snap_points(e)]
     circles=[e for e in cut if e.dxftype()=="CIRCLE"]
     seg=[(Vec2(e.dxf.start),Vec2(e.dxf.end)) for e in cut if e.dxftype()=="LINE"]
@@ -110,7 +116,6 @@ def derived(geometry, cut_layer, fold_layer, ext):
             if c[axis]-previous[axis]>TOL:
                 add(axis,previous,c,side,"hole_center")
                 previous=c
-        creases=[(Vec2(e.dxf.start),Vec2(e.dxf.end)) for e in fold]
         crease_positions={}
         for a,b in creases:
             if abs(a[axis]-b[axis])<TOL:
@@ -151,6 +156,7 @@ def derived(geometry, cut_layer, fold_layer, ext):
             return reach>=hi-TOL
         used_depth=set()
         openings={}
+        centered_floors={}
         for a,b in along:
             low,high=sorted([a,b],key=lambda p:p[width_axis])
             floor=low[deep_axis]
@@ -173,10 +179,24 @@ def derived(geometry, cut_layer, fold_layer, ext):
                 p[width_axis],q[width_axis]=x,y
                 p[deep_axis]=q[deep_axis]=edge
                 openings.setdefault((edge,side),[]).append((p,q))
+                centered_floors.setdefault(round((x+y)/2,5),{}).setdefault(edge,set()).add(round(floor,5))
                 depth_key=(side,round(v1-v0,5))
                 if depth_key not in used_depth:
                     add(deep_axis,low,p,"left" if deep_axis==1 else "bottom","slot_depth")
                     used_depth.add(depth_key)
+        # A crease that joins the midpoints of two opposed slot floors is
+        # already located by their widths and edge chain (e.g. a four-slot lid).
+        # An eccentric fold or a different free crease still needs a dimension.
+        located={round(ext.extmin[width_axis],5)}
+        for center,floors in centered_floors.items():
+            if len(floors)!=2:
+                continue
+            ends=[round(p[deep_axis],5) for a,b in creases for p in (a,b)
+                  if abs(a[width_axis]-center)<TOL and abs(b[width_axis]-center)<TOL]
+            if ends and min(ends) in floors[min(floors)] and max(ends) in floors[max(floors)]:
+                located.add(center)
+        result=[s for s in result if not (s["feature"]=="fold_position" and s["type"]=="xy"[width_axis]
+                and all(round(s[p][width_axis],5) in located for p in ("p1","p2")))]
         for (edge,side), mouths in sorted(openings.items(),key=lambda kv: kv[0][0],reverse=width_axis==1):
             edges=[p for pair in along for p in pair if abs(p[deep_axis]-edge)<TOL]
             first=min(edges,key=lambda p:p[width_axis])
@@ -212,4 +232,16 @@ def derived(geometry, cut_layer, fold_layer, ext):
                                "feature":"notch_radius"})
                 start=min([p for pair in edges for p in pair],key=lambda p:p[width_axis])
                 add(width_axis,start,center,side,"notch_center")
+    # Consecutive crease and slot-depth intervals share a baseline. Dimensions
+    # of another physical interval can have the same value and must survive.
+    for axis,dtype in enumerate(("x","y")):
+        occupied=[]
+        for s in result:
+            if s["type"]!=dtype or s["feature"] not in ("fold_position","slot_depth"):
+                continue
+            interval=tuple(sorted(round(s[p][axis],5) for p in ("p1","p2")))
+            if any(min(interval[1],b)-max(interval[0],a)>TOL for a,b in occupied if (a,b)!=interval):
+                continue
+            s["chain"]="crease-and-slot-depth-"+dtype
+            occupied.append(interval)
     return result

@@ -29,11 +29,6 @@
         "height_adjust_mm": -1,
         "confirmed": true,
         "basis": "原创工艺测试条件"
-      },
-      "flute": {
-        "symbol": "triangle",
-        "angle_deg": 90,
-        "basis": "原创围框工艺指定楞纹沿展开片高度。"
       }
     },
     {
@@ -54,11 +49,6 @@
         "flap_mm": 19,
         "confirmed": true,
         "basis": "原创工艺测试条件"
-      },
-      "flute": {
-        "symbol": "circle",
-        "angle_deg": 0,
-        "basis": "原创盖片工艺指定楞纹沿展开片宽度。"
       }
     },
     {
@@ -85,6 +75,7 @@
       ],
       "role": "packaging",
       "method": "profile",
+      "part_type": "box",
       "profile_normal": [
         0,
         0,
@@ -95,11 +86,7 @@
         0,
         0
       ],
-      "material": "示例瓦楞纸板",
-      "flute": {
-        "symbol": "omni",
-        "basis": "原创示例工艺明确允许此侧板任意楞向取料。"
-      }
+      "material": "示例瓦楞纸板"
     }
   ]
 }

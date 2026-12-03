@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import unicodedata
 
@@ -16,7 +17,7 @@ from ezdxf.math import BoundingBox, Matrix44, Vec2, intersection_line_line_2d, i
 from drafting_linework import prepare_paths
 from drafting_features import aligned_endpoint, arc_angle, axis_key, check_point, derived, snap_points
 from drafting_openings import internal_openings, opening_dimensions
-from flute_marks import add_flute_mark
+from flute_marks import add_flute_mark, flute_note
 
 
 def data(value):
@@ -30,7 +31,7 @@ def fmt(v):
 
 
 def size_text(values):
-    return " × ".join(fmt(x) for x in values) + " mm"
+    return "×".join(fmt(x) for x in values) + " mm"
 
 
 def as_lines(value):
@@ -41,19 +42,48 @@ def as_lines(value):
     return str(value).splitlines()
 
 
-def wrapped(lines, limit):
-    out = []
-    for line in lines:
-        row, width = "", 0.
-        for char in line:
-            advance = 1.05 if unicodedata.east_asian_width(char) in ("F","W") else .72
-            if width + advance > limit and row:
-                out.append(row)
-                row, width = "", 0.
-            row += char
-            width += advance
-        out.append(row)
-    return out
+def note_layout(lines):
+    """Lay out the editable note in A4 paper units before scaling the sheet."""
+    # A full-width SimSun glyph is 1.46 cap heights before applying the
+    # reference STYLE width of .667. Reserve extra space for font metrics.
+    def rows_at(width, height):
+        rows = []
+        for line in (row for field in lines for row in field.splitlines()):
+            tokens = re.findall(r"\d+(?:\.\d+)?(?:×\d+(?:\.\d+)?)*(?: mm)?|[A-Za-z0-9_.-]+|.", line)
+            row, advance = "", 0.
+            for token in tokens:
+                weights = [height*(1.04 if unicodedata.east_asian_width(c) in ("F","W") else .55)
+                           for c in token]
+                length = sum(weights)
+                pieces = [(token,length)] if length < width-height else zip(token,weights)
+                for piece,delta in pieces:
+                    limit = width if piece[0] in "，。：；、）】" else width-height*1.2
+                    if row and advance+delta > limit:
+                        rows.append(row)
+                        row, advance = "", 0.
+                    row += piece
+                    advance += delta
+            rows.append(row)
+        return rows
+
+    height = 5.1
+    while True:
+        for width in (103., 115., 128.):
+            rows = rows_at(width, height)
+            # A 3-on-5 pitch plus ascent/descent and a small clearance below.
+            text_height = height * (1.67 * len(rows) + .5)
+            if text_height <= 148.:
+                return rows, width, height, text_height
+        # Particularly long user-supplied remarks stay in the same entity.
+        height *= .93
+
+
+def note_text(rows):
+    # Prevent project text from becoming MTEXT commands, fields or symbols.
+    def literal(row):
+        return (row.replace("\\","\\\\").replace("{",r"\{").replace("}",r"\}")
+                .replace("^","^ ").replace("%","{%}"))
+    return r"\P".join(literal(row) for row in rows)
 
 
 def plain_text(space, s, point, h, layer, align=TextEntityAlignment.LEFT):
@@ -346,6 +376,8 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
     # reviewed geometry, never from user-supplied coordinates or IDs.
     specs=[{k:v for k,v in s.items() if k not in ("view_bounds","view_gap","opening_id","feature","chain")}
            for s in specs]
+    # Manual dimensions in a projection use that view's datums as well.
+    view_rows=[s for s in features if s.get("view_bounds")]
     for s in specs:
         if s.get("placement","outside") not in ("inside","outside"):
             raise ValueError("placement 应为 inside 或 outside。")
@@ -357,18 +389,46 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
         elif s["type"]=="aligned":
             aligned_endpoint(s["p1"],geometry)
             aligned_endpoint(s["p2"],geometry)
+            if not math.isfinite(float(s["offset_mm"])) or abs(float(s["offset_mm"]))<1e-6:
+                raise ValueError("斜向尺寸偏置 offset_mm 须为非零有限毫米值。")
             if s.get("placement")=="inside":
                 raise ValueError("aligned 当前使用下方或右方外标，内孔宽高可用 x/y 的 inside 模式。")
         elif s["type"] not in ("diameter","radius"):
             raise ValueError(f"不支持的原生尺寸类型 {s['type']}")
-    seen={axis_key(s) for s in specs}
+        if s["type"] in ("x","y"):
+            for row in view_rows:
+                lo,hi=row["view_bounds"]
+                if row["type"]==s["type"] and all(lo[i]-1e-5<=s[p][i]<=hi[i]+1e-5
+                                                  for i in (0,1) for p in ("p1","p2")):
+                    s.update(view_bounds=row["view_bounds"],view_gap=row["view_gap"])
+                    break
     manual_datums={(s["opening_id"],s["feature"]) for s in specs if "opening_id" in s
                    and s.get("feature") in ("opening_x_clearance","opening_y_clearance")}
-    for s in features:
+    candidates=specs+[dict(s) for s in features if (s.get("opening_id"),s.get("feature")) not in manual_datums]
+    overall=[]
+    if flat:
+        x0,y0,x1,y1=ext.extmin.x,ext.extmin.y,ext.extmax.x,ext.extmax.y
+        overall=[dict(type="x",p1=(x0,y0),p2=(x1,y0),feature="overall_width"),
+                 dict(type="y",p1=(x1,y0),p2=(x1,y1),feature="overall_height")]
+    seen={axis_key(s) for s in overall}
+    specs=[]
+    for s in candidates:
+        if s["type"] in ("diameter","radius"):
+            center=Vec2(s["center"])
+            radius=s.get("radius")
+            kind="CIRCLE" if s["type"]=="diameter" else "ARC"
+            curves=[e for e in geometry if e.dxftype()==kind
+                    and Vec2(e.ocs().to_wcs(e.dxf.center)).distance(center)<1.e-5
+                    and (radius is None or abs(float(radius)-e.dxf.radius)<1.e-5)
+                    and (kind=="CIRCLE" or arc_angle(e,s.get("angle")) is not None)]
+            if len(curves)!=1:
+                raise ValueError("直径或半径尺寸的中心、半径和方向未唯一对应到本件的实际圆或圆弧。")
+            s["curve"]=curves[0]
         key=axis_key(s)
-        if key not in seen and (s.get("opening_id"),s.get("feature")) not in manual_datums:
+        if key not in seen:
             specs.append(s)
             seen.add(key)
+    specs.extend(overall)
     attr = {"layer":"DIM","color":1}
     for definition in specs:
         dtype = definition["type"]
@@ -387,30 +447,17 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
             placements.append(side)
             continue
         if dtype=="radius":
-            center=Vec2(definition["center"])
-            radius=definition.get("radius")
-            arcs=[e for e in geometry if e.dxftype()=="ARC"
-                  and Vec2(e.ocs().to_wcs(e.dxf.center)).distance(center)<1.e-5
-                  and (radius is None or abs(float(radius)-e.dxf.radius)<1.e-5)
-                  and arc_angle(e,definition.get("angle")) is not None]
-            if len(arcs)!=1:
-                raise ValueError("半径标注的中心、半径和方向未唯一指向实际圆弧。")
-            hole=next((hole for hole in openings if arcs[0] in hole["edges"]),None)
+            arc=definition["curve"]
+            hole=next((hole for hole in openings if arc in hole["edges"]),None)
             if definition.get("placement")=="inside" and not hole:
                 raise ValueError("内部半径尺寸须取自闭合内孔的圆弧。")
-            result.append(local_radius_dimension(space, arcs[0], definition.get("angle"),
+            result.append(local_radius_dimension(space, arc, definition.get("angle"),
                          hole if definition.get("placement") != "outside" else None, geometry, result, h))
             placements.append("near_arc")
             continue
         if dtype == "diameter":
             center = Vec2(definition["center"])
-            radius = definition.get("radius")
-            candidates = [c for c in geometry if c.dxftype()=="CIRCLE"
-                          and Vec2(c.ocs().to_wcs(c.dxf.center)).distance(center)<1e-5
-                          and (radius is None or abs(c.dxf.radius-float(radius))<1e-5)]
-            if len(candidates)!=1:
-                raise ValueError("孔径尺寸的中心/半径未唯一对应到本件的原生圆。")
-            circle=candidates[0]
+            circle=definition["curve"]
             hole=next((hole for hole in openings if circle in hole["edges"]),None)
             if definition.get("placement")=="inside" and not hole:
                 raise ValueError("内部直径标注须取自闭合内孔。")
@@ -460,12 +507,6 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
             edge=dim_bounds.extmin.y-spacing if dtype=="x" else dim_bounds.extmax.x+spacing
         result.append(linear(space,definition["p1"],definition["p2"],dtype,side,row,dim_bounds,h,geometry,edge))
         placements.append(side)
-    if flat:
-        x0,y0,x1,y1=ext.extmin.x,ext.extmin.y,ext.extmax.x,ext.extmax.y
-        result.append(linear(space,(x0,y0),(x1,y0),"x","bottom",used["bottom"]+1,ext,h,geometry))
-        result.append(linear(space,(x1,y0),(x1,y1),"y","right",used["right"]+1,ext,h,geometry))
-        details.extend(["overall_width","overall_height"])
-        placements.extend(["bottom","right"])
     return result, details, placements
 
 
@@ -473,6 +514,8 @@ def projection_dimensions(part, geometry, names):
     """Measure individual visible projections; view origins are sheet positions, not measurements."""
     result=[]
     view_names={v.get("view","").lower() for v in part.get("views",[])}
+    full_spans={}
+    sections=[]
     for view in part.get("views",[]):
         name=view.get("view","").lower()
         axes={"front":[(0,"bottom","width"),(1,"right","height")],
@@ -521,14 +564,29 @@ def projection_dimensions(part, geometry, names):
                     gaps.append(y-(oy+oh))
                 if axis==1 and min(y+h,oy+oh)>max(y,oy) and ox>x+w:
                     gaps.append(ox-(x+w))
-            result.append({"type":"xy"[axis],"p1":list(p1),"p2":list(p2),"side":side,"row":1,"view_gap":min(gaps,default=None),
-                           "view_bounds":[[x,y,0],[x+w,y+h,0]],"feature":f"view_{name}_{term}"})
+            spec={"type":"xy"[axis],"p1":list(p1),"p2":list(p2),"side":side,"row":1,"view_gap":min(gaps,default=None),
+                  "view_bounds":[[x,y,0],[x+w,y+h,0]],"feature":f"view_{name}_{term}"}
+            if name=="section":
+                # A section is contained in the solid. If it spans the complete
+                # extent on the same model axis, both datums are already shown.
+                directions={"x":"yz","y":"xz","z":"xy"}.get(view.get("axis"),"??")
+                sections.append((directions[axis],hi-lo,spec))
+            else:
+                directions={"front":"xz","right":"yz","top":"xy"}[name]
+                full_spans[directions[axis]]=hi-lo
+                result.append(spec)
+    result.extend(spec for direction,width,spec in sections if
+                  direction not in full_spans or abs(width-full_spans[direction])>1e-5)
     return result
 
 
 def sheet_notes(part, spec, method, ext, warnings):
     flat = method not in ("views","projection","section")
     formed = spec.get("formed_size_mm") or part.get("outside_mm")
+    if not formed and not flat:
+        views = {v["view"]:v["size_mm"] for v in part.get("views",[]) if "size_mm" in v}
+        if "front" in views and "top" in views:
+            formed = [views["front"][0], views["top"][1], views["front"][1]]
     values = []
     if formed:
         values.append("成型外形 " + size_text(formed))
@@ -547,8 +605,11 @@ def sheet_notes(part, spec, method, ext, warnings):
         material += "，厚 " + fmt(th) + " mm"
     qty = part.get("quantity",spec.get("quantity"))
     name = spec.get("name") or part.get("name") or part["id"]
-    lines = ["品名  "+name, "规格  "+"；".join(values),"材质  "+material,
-             "数量  "+(str(qty) if qty is not None else "待填写")]
+    lines = ["品名："+name, "规格："+values[0], *values[1:], "材质："+material,
+             "数量："+(str(qty) if qty is not None else "待填写")]
+    direction = flute_note(part, spec)
+    if direction:
+        lines.append(direction)
     details = (as_lines(spec.get("notes") or part.get("notes")) + as_lines(part.get("geometry_basis") or part.get("basis"))
                + as_lines(part.get("process_basis")) + list(warnings))
     if method in ("sleeve","cap") and part.get("template_confirmed") and part.get("compensation_recorded"):
@@ -556,7 +617,7 @@ def sheet_notes(part, spec, method, ext, warnings):
     if not flat:
         details.append("视图仅用于形状核对；下料展开需另行确定。")
     unique = list(dict.fromkeys(details))
-    lines += ["备注  "+(unique[0] if unique else "待填写")]+unique[1:]
+    lines += ["备注："+(unique[0] if unique else "待填写")]+unique[1:]
     return lines
 
 
@@ -689,10 +750,9 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
                     view_labels.append(plain_text(space,labelname,(vx+vw/2,vy+vh+h*.33),h*.65,"INFO",TextEntityAlignment.CENTER))
         # Use the finished frame as the paper scale. A large flat and a small
         # perforated insert can otherwise print with very different numeral sizes.
-        ratio = 297./210.
         paper_text=4.5
         dim_h=1.55*h
-        for attempt in range(8):
+        for attempt in range(12):
             dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),drawn,ext,dim_h,flat,features,openings)
             collisions=label_overlap(dims)
             line_conflicts=dimension_line_collisions(dims,drawn,dim_h)
@@ -702,32 +762,36 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             if line_conflicts:
                 warnings.append("有尺寸文字与图线相交，需复核标注位置。")
             body=bbox.extents(drawn+view_labels+dims)
-            words=wrapped(sheet_notes(part,spec,method,ext,warnings),25)
-            nh=h*.82
-            notes=[plain_text(space,s,(body.extmax.x+3*h,body.extmax.y-nh*(1.2+1.9*i)),nh,"INFO")
-                   for i,s in enumerate(words)]
-            body.extend(bbox.extents(notes))
-            height=max(body.size.x/(ratio-.096)+6*h, body.size.y/.74+7*h,30*h)
-            if abs(dim_h*210./height-paper_text)<.025 or attempt==7:
+            rows,note_width,note_height,note_extent=note_layout(sheet_notes(part,spec,method,ext,warnings))
+            # Paper margins are 14 mm; keep the figure above the title (top at
+            # 40 mm) and a 7 mm corridor between the figure and its note.
+            scale=max(body.size.x/(297-28-7-note_width), body.size.y/(196-47),30*h/210)
+            height=210*scale
+            if abs(dim_h/scale-paper_text)<.025 or attempt==11:
                 break
             for d in dims:
                 discard_dimension(space,d)
-            for e in notes:
-                space.delete_entity(e)
-            dim_h=paper_text*height/210.
+            dim_h=paper_text*scale
         marks,mark_report=add_flute_mark(space,part,spec,names,drawn,dims,h)
-        drawn+=view_labels+notes+dims+marks
-        width=ratio*height
-        dx=x+.048*height+2*h-body.extmin.x
-        dy=.2*height+2*h-body.extmin.y
+        drawn+=view_labels+dims+marks
+        width=297*scale
+        dx=x+14*scale-body.extmin.x
+        dy=47*scale-body.extmin.y
         transform=Matrix44.translate(dx,dy,0)
         for e in drawn:
             e.transform(transform)
+        anchor=(body.extmax.x+dx+7*scale, max(body.extmax.y+dy,(47+note_extent)*scale))
+        note=space.add_mtext(note_text(rows), dxfattribs={
+            "layer":"INFO","color":7,"style":"SHEET_DIM_TEXT","insert":anchor,"attachment_point":1,
+            "width":note_width*scale,"char_height":note_height*scale,
+            "line_spacing_style":2,"line_spacing_factor":1.0})
         title=draw_frame(space,x,width,height,bool(job.get("title_labels",True)))
         sheets.append({"id":key,"method":method,"source_solids":part.get("source_solids",[]),
             "frame_mm":[x,0,x+width,height],"title_mm":title,"translation_mm":[dx,dy],
             "dimension_values_mm":[d.get_measurement() for d in dims],"node_check":checks,
             "dimension_sources":sources,"dimension_placements":placements,"flute_mark":mark_report,
+            "note_block":{"handle":note.dxf.handle,"paper_height_mm":note_height,"paper_width_mm":note_width,
+                          "rows":len(rows)},
             "dimension_text_height_mm":dim_h,"dimension_paper_height_mm":dim_h*210./height,
             "dimension_text_collisions":collisions,"dimension_line_collisions":line_conflicts,"warnings":warnings})
         x+=width+max(height*.06,10)

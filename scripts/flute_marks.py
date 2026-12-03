@@ -9,6 +9,36 @@ from ezdxf.enums import TextEntityAlignment
 from ezdxf.path import make_path
 
 
+def _part_type(part, spec):
+    """Classify the drawn packaging part, not the enclosing assembly or its contents."""
+    types = {"sleeve", "box", "divider", "cap", "flat_pad"}
+    declared = spec.get("part_type")
+    method = part.get("method") or part.get("kind")
+    if declared is not None:
+        if not isinstance(declared, str) or declared not in types:
+            raise ValueError(f"{part['id']}: part_type 应为 sleeve、box、divider、cap 或 flat_pad。")
+        if method in ("sleeve", "cap") and (declared in ("cap", "flat_pad")) != (method == "cap"):
+            raise ValueError(f"{part['id']}: part_type 与展开模板的默认楞向冲突，请核对该件类型。")
+        return declared
+    if method in ("sleeve", "cap"):
+        return method
+    name = str(spec.get("name") or part.get("name") or "").strip().casefold()
+    # CAD part lists commonly distinguish 平卡1/平卡2 or 刀卡 A/B.
+    name = re.sub(r"(?<=[\u4e00-\u9fff])\s*[-_]?\s*(?:[a-z]\d*|\d+号?|[（(]\s*[a-z0-9]+\s*[）)])$", "", name)
+    # Match the part noun at the end. A 纸箱内衬 is not itself a 箱.
+    if re.search(r"(?:天地盖(?:纸?[箱盒]型?)?|[天地上下顶底]盖|开槽盖)片?$|\b(?:top|bottom) (?:cap|lid)$", name):
+        return "cap"
+    if re.search(r"平卡(?:片)?$|\bflat (?:pad|card)$", name):
+        return "flat_pad"
+    if re.search(r"围框(?:片)?$|\bsleeve$", name):
+        return "sleeve"
+    if re.search(r"刀卡(?:片)?$|\bdivider$", name):
+        return "divider"
+    if re.search(r"[箱盒]型?$|\b(?:box|carton)$", name):
+        return "box"
+    return None
+
+
 def _flute_spec(part, spec):
     key = part["id"]
     material = str(spec.get("material") or part.get("material") or "").strip().lower()
@@ -25,15 +55,29 @@ def _flute_spec(part, spec):
     obvious_other = re.search(r"泡棉|泡沫|珍珠棉|海绵|蜂窝|灰板|白卡纸|木|胶合板|金属|塑料|中空板|\b(epe|eva|epp|eps|foam|honeycomb|plywood|wood|steel|plastic)\b", material)
     if (flute is not None or declared is True) and (negative or (obvious_other and not known_board)):
         raise ValueError(f"{key}: 楞向与填写的非瓦楞板材质冲突，请核对当前件或面层。")
-    if declared is None and not known_board and flute is None:
+    placement_only = isinstance(flute, dict) and not (flute.keys() - {"center_mm", "view"})
+    use_default = flute is None or placement_only
+    if use_default and declared is not True and not known_board and (obvious_other or negative):
+        return None
+    kind = _part_type(part, spec) if use_default and declared is not False else None
+    if declared is None and not known_board and use_default:
         paper_words = re.search(r"纸箱|纸板|纸盒|cardboard|paperboard|carton", material + str(part.get("name","")).lower())
-        if not (obvious_other or negative) and (paper_words or part.get("method") in ("sleeve", "cap")):
+        if not (obvious_other or negative) and (paper_words or kind):
             raise ValueError(f"{key}: 当前材质未明确是否为瓦楞纸板，请按实物或BOM填写 corrugated。")
         return None
     if declared is False:
         return None
+    if use_default and kind:
+        if obvious_other and declared is not True:
+            raise ValueError(f"{key}: 混合材料请先确认当前标记所在的瓦楞板面。")
+        name = {"sleeve":"围框", "box":"箱型", "divider":"刀卡", "cap":"天地盖", "flat_pad":"平卡"}[kind]
+        flute = dict(flute or {})
+        if kind in ("cap", "flat_pad"):
+            flute.update(symbol="omni", basis=f"{name}件型默认万向。")
+        else:
+            flute.update(symbol="triangle", angle_deg=90, basis=f"{name}件型默认瓦楞沿本件图面向上。")
     if not isinstance(flute, dict) or flute.get("symbol") not in ("triangle", "circle", "omni"):
-        raise ValueError(f"{key}: 瓦楞件需要在 flute 中明确 symbol（triangle、circle 或 omni）及工艺依据。")
+        raise ValueError(f"{key}: 请明确瓦楞件的 part_type 或填写完整的 flute（symbol、方向及工艺依据）。")
     if not isinstance(flute.get("basis"), str) or not flute["basis"].strip():
         raise ValueError(f"{key}: 缺少 flute.basis，请记录已确认楞向或允许全向的来源。")
     if flute["symbol"] == "omni":
@@ -44,6 +88,20 @@ def _flute_spec(part, spec):
         if type(value) not in (int, float) or not math.isfinite(value):
             raise ValueError(f"{key}: 请提供基于本件二维坐标的 flute.angle_deg；水平方向为 0°，逆时针为正。")
     return flute
+
+
+def flute_note(part, spec):
+    flute = _flute_spec(part, spec)
+    if flute is None:
+        return None
+    if flute["symbol"] == "omni":
+        return "瓦楞方向：万向（可任意方向取料）"
+    angle = flute["angle_deg"] % 180.
+    if math.isclose(angle, 90., abs_tol=1e-8):
+        return "瓦楞方向：向上（沿图面竖向）"
+    if math.isclose(angle, 0., abs_tol=1e-8):
+        return "瓦楞方向：横向（沿图面水平方向）"
+    return f"瓦楞方向：自图面水平向右逆时针 {angle:g}°"
 
 
 def _outline_segments(entities, sagitta):

@@ -169,7 +169,9 @@ def _signature(path):
             spec = (alignment.name, vec(point), vec(end) if end is not None else (), ent.plain_text(),
                     round(d.height,5), round(d.rotation % 360,5), d.get("tag","") if kind=="ATTDEF" else "")
         elif kind == "MTEXT":
-            spec = (vec(d.insert),ent.plain_text(),round(d.char_height,5),d.attachment_point)
+            spec = (vec(d.insert), ent.plain_text(), round(d.char_height,5), d.attachment_point,
+                    d.style.casefold(), round(d.width,5), round(d.line_spacing_factor,5),
+                    d.line_spacing_style, vec(ent.get_text_direction().normalize()))
         elif kind == "SPLINE":
             spec = (d.degree,tuple(vec(p) for p in ent.control_points),tuple(vec(p) for p in ent.fit_points),
                     tuple(round(float(k),8) for k in ent.knots),tuple(round(float(w),8) for w in ent.weights))
