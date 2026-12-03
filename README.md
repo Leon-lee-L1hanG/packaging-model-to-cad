@@ -1,10 +1,12 @@
 # 包装模型出 CAD 打样图
 
-将三维包装模型分件，输出一个可编辑的 DWG 或 DXF。各件横向并排，保留刀线、折线和原生尺寸。右下题签含优纳伯 UNI-PACKING 标识、格线和固定栏名。首次使用时，制图人、客户名称、图号等填写格默认空白。
+将三维包装模型分件，输出一个可编辑的 DWG 或 DXF。各件横向并排，保留刀线、折线和原生尺寸。右下题签含优纳伯 UNI-PACKING 标识、格线和固定栏名。页码默认从左到右编号。五框示例依次显示“第1页”至“第5页”，每框显示“共5页”。首次使用时，制图人、客户名称、图号等填写格默认空白。
 
 可直接下载[原创示例 DWG](examples/fixture.dwg)。[源模型](examples/fixture.step)含六个实体。[作业单](examples/job.json)选择挡板、围框、开槽盖、阶梯衬垫和手挽孔侧板，排成五框。每框的制造说明可双击一个多行文本整体编辑。开槽盖下方依次标 16、6、100、6、16 mm，右方标 19、74、19 mm，总宽 144 mm、总高 112 mm。在件内，围框和箱体侧板显示竖向楞纹，盖片显示万向符号 `#!`。手挽孔宽 44 mm、高 12 mm，规格与定位在侧板内就近标。
 
 ## 给同事的用法
+
+**使用豆包工作**，下载[豆包技能 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip)，在电脑端的技能管理中导入该 ZIP，然后让豆包用随包示例出图。**使用普通豆包对话**，下载[Windows 本地运行包](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad.zip)，解压后双击 `start-windows.cmd`，选 3 可先试出示例。自己的模型由选项 1 生成可发给豆包的清单，再用选项 2 读取豆包返回的作业单。[豆包操作说明](references/doubao.md)
 
 下载[最新技能 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad.zip) 后解压，或执行下面的命令。支持目录式技能的 Agent 可把仓库根目录作为名为 `packaging-model-to-cad` 的技能安装。例如在 Codex 中复制到个人技能目录下的同名子目录。使用其他可运行本地命令的 Agent 时，将整个文件夹提供给它，并让它先读根目录的 [SKILL.md](SKILL.md)。
 

@@ -57,9 +57,10 @@ def _validated_fields(pairs):
             raise ValueError(f"图幅字段 {label} 应填写单行文字。")
         value = value.strip()
         if key == "pagination" and value:
-            if value not in ("auto", "自动"):
-                raise ValueError("页码请填写 auto 或 自动，由当前文件的图幅数量生成。")
-            value = "auto"
+            modes = {"auto": "auto", "自动": "auto", "off": "off", "关闭": "off"}
+            if value not in modes:
+                raise ValueError("页码可设为 自动（auto）或 关闭（off）。")
+            value = modes[value]
         values[key] = value
     return values
 
@@ -135,6 +136,7 @@ def update_profile(path, assignments, removals):
 
 
 def effective_title_values(job):
-    local = load_profile(profile_path())
-    local.update(field_values(job.get("title_values", {})))
-    return {k:v for k,v in local.items() if v}
+    values = {"pagination": "auto"}
+    values.update(load_profile(profile_path()))
+    values.update(field_values(job.get("title_values", {})))
+    return {k:v for k,v in values.items() if v}
