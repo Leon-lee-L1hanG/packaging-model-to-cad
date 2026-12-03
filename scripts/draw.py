@@ -54,17 +54,20 @@ def step_input(path):
     return path.resolve()
 
 
-def export_ics(source, target):
-    from model_geometry import digest, inventory
-
+def _export_ics_inventory(source, target):
     if os.name != "nt" or source.suffix.lower() != ".ics" or not source.is_file():
         raise ValueError("export-ics 需要 Windows、已注册的 CAXA 3D 和现有 .ics 场景。")
+    with source.open("rb") as file:
+        if b"BEGIN:VCALENDAR" in file.read(128).replace(b"\0", b"").upper():
+            raise ValueError("收到的是日历 .ics，请提供 CAXA 3D 实体设计保存的模型。")
     if target.suffix.lower() not in (".step", ".stp"):
         raise ValueError("输出扩展名应为 .step 或 .stp。")
     require_new(target)
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     if not compiler.is_file():
         raise ValueError("未找到 64 位 .NET Framework 编译器。也可在 CAXA 中另存为 STEP。")
+    from model_geometry import digest, inventory
+
     original = digest(source)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
@@ -79,7 +82,42 @@ def export_ics(source, target):
         if digest(source) != original:
             raise ValueError("导出途中 ICS 版本变化，请重新核对。")
         publish([(generated, target)])
+    return original, counts
+
+
+def export_ics(source, target):
+    _, counts = _export_ics_inventory(source, target)
     return {"step": str(target), "step_sha256": counts["step_sha256"], "solids": len(counts["solids"])}
+
+
+def prepare_attachment(source, work_dir):
+    """Keep one stable STEP and its measured inventory across chat turns."""
+    source = source.resolve(strict=True)
+    suffix = source.suffix.lower()
+    if not source.is_file() or suffix not in (".ics", ".step", ".stp"):
+        raise ValueError("聊天附件需要是 CAXA 3D 的 .ics 或 STEP/STP 实体模型。")
+    work_dir = work_dir.resolve()
+    step, receipt = work_dir / "scene.step", work_dir / "inventory.json"
+    require_new(step)
+    require_new(receipt)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+        stage = Path(tmp)
+        snapshot = stage / "scene.step"
+        if suffix == ".ics":
+            source_sha, counts = _export_ics_inventory(source, snapshot)
+        else:
+            from model_geometry import digest, inventory
+
+            shutil.copyfile(source, snapshot)
+            counts = inventory(snapshot)
+            source_sha = digest(source)
+            if counts["step_sha256"] != source_sha:
+                raise ValueError("读取途中 STEP 附件版本变化，请重新读取。")
+        result = {"step": str(step), "inventory": str(receipt), "source_sha256": source_sha, **counts}
+        write_json(stage / "inventory.json", result)
+        publish([(snapshot, step), (stage / "inventory.json", receipt)])
+    return result
 
 
 def build(args):
@@ -149,6 +187,9 @@ def main():
     inspect = cmds.add_parser("inspect", help="List the model solids and revision digest.")
     inspect.add_argument("step", type=Path)
     inspect.add_argument("--output", type=Path, help="Save inventory to a new JSON file.")
+    attachment = cmds.add_parser("prepare-attachment", help="Read a chat model attachment and return its STEP and measured solids.")
+    attachment.add_argument("source", type=Path, help="Readable local path of the received ICS, STEP or STP file.")
+    attachment.add_argument("work_dir", type=Path, help="Separate working directory for this attachment.")
     draw = cmds.add_parser("build", help="Build one drawing and an adjacent verification report.")
     draw.add_argument("step", type=Path)
     draw.add_argument("job", type=Path)
@@ -171,6 +212,8 @@ def main():
         result = build(args)
     elif args.command == "export-ics":
         result = export_ics(args.source, args.output)
+    elif args.command == "prepare-attachment":
+        result = prepare_attachment(args.source, args.work_dir)
     elif args.command == "title-profile":
         path = profile_path()
         if args.assignments or args.removals:

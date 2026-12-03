@@ -187,12 +187,33 @@ def _signature(path):
     return data
 
 
+def _registered_core_console():
+    if os.name != "nt":
+        return None
+    import winreg
+
+    try:
+        clsid = winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, r"AutoCAD.Application\CLSID")
+        server = winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{clsid}\LocalServer32")
+    except OSError:
+        return None
+    # Registered LocalServer32 may be unquoted even when its path contains spaces.
+    match = re.match(r'^\s*"?(.+?\\acad\.exe)"?(?:\s|$)', os.path.expandvars(server), re.IGNORECASE)
+    if match:
+        console = Path(match[1]).with_name("accoreconsole.exe")
+        if console.is_absolute() and console.is_file():
+            return str(console)
+    return None
+
+
 def write_dwg(dxf, dwg, acad=None, oda=None):
     if acad and oda:
         raise ValueError("请选择一个 DWG 转换器。")
     if not (acad or oda):
         acad = os.getenv("ACCORECONSOLE") or shutil.which("accoreconsole")
         oda = os.getenv("ODA_FILE_CONVERTER") or shutil.which("ODAFileConverter")
+        if not (acad or oda):
+            acad = _registered_core_console()
     if acad and Path(acad).is_file():
         acad = str(Path(acad).resolve())
     if oda and Path(oda).is_file():

@@ -6,7 +6,13 @@
 
 ## 给同事的用法
 
-**使用豆包工作**，下载[豆包技能 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip)，在电脑端的技能管理中导入该 ZIP，然后让豆包用随包示例出图。**使用普通豆包对话**，下载[Windows 本地运行包](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad.zip)，解压后双击 `start-windows.cmd`，选 3 可先试出示例。自己的模型由选项 1 生成可发给豆包的清单，再用选项 2 读取豆包返回的作业单。[豆包操作说明](references/doubao.md)
+在豆包「工作」的新任务中发下面这句话，安装后在同一对话附上自己的 CAXA 3D `.ics`。把品名、材料等已知要求一并发给豆包即可。
+
+> 请从 https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip 下载并安装 packaging-model-to-cad 技能。安装好后等我发 CAXA 模型。
+
+> 用这个附件里的包装件生成打样 DWG，把可下载的 CAD 文件发回这条对话。
+
+在已授权的 Windows 本地电脑上，技能可以用 CAXA 3D 读取 ICS，再用 AutoCAD 或 ODA 写 DWG。手机可通过豆包工作连接自己已配对、运行着这些软件的电脑。纯云端任务需要有能读取原生 ICS 的转换引擎；公开包未提供托管转换服务。豆包账号的安装、原文件访问、实际文件回传能力和一次样件的核对方法见[豆包操作说明](references/doubao.md)。
 
 下载[最新技能 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad.zip) 后解压，或执行下面的命令。支持目录式技能的 Agent 可把仓库根目录作为名为 `packaging-model-to-cad` 的技能安装。例如在 Codex 中复制到个人技能目录下的同名子目录。使用其他可运行本地命令的 Agent 时，将整个文件夹提供给它，并让它先读根目录的 [SKILL.md](SKILL.md)。
 

@@ -1,26 +1,29 @@
-# 在豆包使用包装 CAD 出图技能
+# 在豆包对话中发送 CAXA，领取 CAD
 
-## 豆包工作电脑版
+## 给同事的两句话
 
-在提供对话安装技能的豆包工作中，可以直接发送这一句：
+在豆包「工作」开启任务。首次在对话中发送这句，等待该账号的技能安装结果。
 
-> 帮我从 https://github.com/Leon-lee-L1hanG/packaging-model-to-cad 安装 packaging-model-to-cad 技能，用随包模型出一份打样 DXF，把文件给我。
+> 请从 https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip 下载并安装 packaging-model-to-cad 技能。安装好后等我发 CAXA 模型。
 
-也可以下载专用包，自己选择要导入的版本。
+在同一对话附上真实的 `.ics` 文件，再发这句。可以一并写明只画哪些件、材料及数量。
 
-1. 下载[豆包专用 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip)。打开电脑端的豆包工作，在“技能·连接器·伙伴”的技能管理中选择本地导入，选中下载的 ZIP。该包打开即为 `SKILL.md`，可直接用于导入。[豆包工作技能管理说明](https://www.feishu.cn/content/article/7677519271848610746)
-2. 在可以访问本机文件和命令的工作环境里，先发送下面这句话。首次试跑使用随包示例，无需提供公司的模型。
+> 用我刚发的 CAXA 模型生成包装打样 DWG，把可下载的 CAD 文件发回这条对话。如果影响下料的信息不足，请直接在这里问我。
 
-   > 使用 packaging-model-to-cad，用随包的 fixture.step 和 job.json 生成一份新的打样 DXF。把生成的 CAD 文件给我，并读取每个图框右下角的页码。
+豆包官方说明可在工作任务中上传文件、使用自定义技能和下载生成的成果。不同账号及任务模式可用的工具以当前客户端为准。安装成功应以账号可调用该技能为准，交付成功应以能点击领取并用 CAD 打开本次结果为准。[技能管理](https://www.doubao.com/work/docs/zh-cn/articles/081010973544-skills) · [工作任务说明](https://www.doubao.com/work/docs/zh-cn/articles/047323472965-work-task-mode) · [成果下载](https://www.doubao.com/work/docs/zh-cn/articles/805094220666-faqs)
 
-3. 示例应得到 5 个横排图框，左到右分别写“第1页”至“第5页”，总页数都是 5。再选择自己的 STEP 模型，请豆包核对包装件、材料和工艺后出图。Windows 上读取 ICS 需要 CAXA 3D；生成 DWG 需要可用的 AutoCAD Core Console 或 ODA File Converter。运行环境安装的 Python 依赖见 [requirements.txt](../requirements.txt)。
+## 执行环境
 
-## 普通豆包对话配合 Windows 本地出图
+| 使用位置 | 原生 ICS 在哪里读取 |
+| --- | --- |
+| 已装 CAXA 3D 的 Windows 电脑 | 在豆包工作选择「本地电脑」，允许当前任务访问模型、技能和成果目录。该电脑需有可用的 Python 出图环境，生成 DWG 另需 AutoCAD Core Console 或 ODA File Converter。 |
+| 使用手机，已在豆包工作连接自己的 CAD 电脑 | 选择连接到该电脑的任务，电脑和豆包工作须在线；由授权的 Windows 环境实际读模型、出图。跨端附件和成果能否完整同步应在自己的账号试收一次。 |
+| 网页、独立手机或未安装 CAXA 的电脑，只使用豆包云电脑 | 文件可以作为附件提交。当前公开技能读取原生 ICS 需要已授权的原生转换环境；单独安装这个 ZIP 无法给云电脑提供 CAXA 许可证或原生读取服务。 |
 
-1. 下载[通用 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad.zip)，完整解压，双击目录里的 `start-windows.cmd`。建议使用 64 位 Python 3.12。首次缺少 CAD 库时，按提示选择是否安装到当前用户的独立环境。选 **3** 可以用原创样例直接出图。
-2. 处理自己的模型时选 **1**，选择 STEP/STP 或 ICS 和一个新的 TXT 保存位置。助手读取实体编号、包围盒、体积和模型校验值，生成给豆包的清单。选了 ICS 时，同时在本机导出对应的 STEP。原始模型留在本机。
-3. 把 TXT 发给豆包，说明哪些实体是包装件、品名和材料，以及已知的工艺，并让它返回完整作业单 JSON。清单里的尺寸、实体编号会随 TXT 一起分享。
+## 用原创模型核对
 
-   > 请按附件中的实体编号和我的选件要求整理作业单。影响下料的材料、槽宽或折压补偿不清楚时先问我。确认后返回完整 JSON。
+将[四实体 CAXA 样件](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/download/v1.0.7/public-four-body.ics)作为附件发送，再说：
 
-4. 回到 `start-windows.cmd` 选 **2**，选择刚才对应的 STEP，再选择保存的 JSON/TXT 或粘贴豆包回复的完整 JSON，最后选一个新的 DXF 或 DWG 文件名。要出单件机用 DXF 时按提示选择。CAD 和回读报告保存在电脑上的目标位置。
+> 请读取附件，只画第 4 个实体的带孔挡板，用 3 mm 测试板材，数量 1 件，按轮廓出一份新的打样 DWG，直接把文件发给我。
+
+收到的新 DWG 应是一张 50 × 32 mm 挡板图，带通孔和半圆缺口，右下角为第1页、共1页。原生 CAD 测量应得到 7 个尺寸。用成果附件打开文件，能选中刀线、圆弧及尺寸对象，即可与同事核对同一次运行。
