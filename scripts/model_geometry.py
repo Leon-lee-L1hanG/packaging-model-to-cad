@@ -503,7 +503,7 @@ def prepare_geometry(step_path, job, out_dxf):
                     source_solids=indices,solid=indices[0],name=spec.get("name",pid),
                     material=spec.get("material",""),quantity=quantity,notes=spec.get("notes",""),
                     origin_mm=[0.,0.],geometry_basis=info["basis"],warnings=warnings)
-        for key in ("machine_size_mm","nominal_size_mm","dimensions","quantity_basis","group_basis","assembly_reference"):
+        for key in ("machine_size_mm","machine_layout","nominal_size_mm","dimensions","quantity_basis","group_basis","assembly_reference"):
             if key in spec:
                 info[key]=spec[key]
         parts.append(info)

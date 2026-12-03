@@ -17,6 +17,7 @@ from ezdxf.math import BoundingBox, Matrix44, Vec2, intersection_line_line_2d, i
 from drafting_linework import prepare_paths
 from drafting_features import aligned_endpoint, arc_angle, axis_key, check_point, derived, snap_points
 from drafting_openings import internal_openings, opening_dimensions
+from dimension_witness import outer_witness_anchor
 from flute_marks import add_flute_mark
 from title_logo import add_title_logo
 from title_profile import effective_title_values
@@ -98,7 +99,7 @@ def layer(doc, name, role):
     if name in doc.layers:
         return
     doc.layers.new(name, dxfattribs={"color":{"HIDDEN":8,"FOLD":1}.get(role,7),
-                   "linetype":"SHEET_DASH" if role in ("FOLD","HIDDEN") else "CONTINUOUS"})
+                   "linetype":{"FOLD":"CREASE_DASH","HIDDEN":"SHEET_DASH"}.get(role,"CONTINUOUS")})
 
 
 def clone(space, entity, name):
@@ -193,34 +194,6 @@ def finish_dimension(d, h):
     return d.dimension
 
 
-def witness_style(p1,p2,axis,edge,h,geometry):
-    """Shorten only witnesses that would repaint a collinear cut or crease."""
-    style=dimension_style(h)
-    free=None
-    depth=1-axis
-    for index,p in enumerate((p1,p2),1):
-        near,far=sorted((p[depth],edge))
-        for e in geometry:
-            if e.dxftype()!="LINE":
-                continue
-            a,b=e.dxf.start,e.dxf.end
-            if max(abs(a[axis]-p[axis]),abs(b[axis]-p[axis]))>1e-5:
-                continue
-            if min(a[depth],b[depth])+1.e-5 < edge < max(a[depth],b[depth])-1.e-5:
-                # The arrow already lands on the material edge. A witness
-                # along this side would colour the actual outline red.
-                style[f"dimse{index}"]=1
-            lo=max(near,min(a[depth],b[depth]))
-            hi=min(far,max(a[depth],b[depth]))
-            if hi-lo>1e-5:
-                distance=min(abs(edge-lo),abs(edge-hi))
-                free=distance if free is None else min(free,distance)
-    if free is not None:
-        limit=min(free,abs(p1[depth]-edge),abs(p2[depth]-edge))
-        style.update(dimfxlon=1,dimfxl=max(.04*h,limit-.16*h))
-    return style
-
-
 def linear(space, p1, p2, dtype, side, row, ext, h, geometry, edge=None, along_shift=None):
     is_x = dtype == "x"
     distance = abs(p2[0]-p1[0]) if is_x else abs(p2[1]-p1[1])
@@ -231,7 +204,7 @@ def linear(space, p1, p2, dtype, side, row, ext, h, geometry, edge=None, along_s
         edge = ext.extmin.y-level if is_x else ext.extmax.x+level
     base = (p1[0],edge) if is_x else (edge,p1[1])
     d = space.add_linear_dim(base,p1,p2,angle=0 if is_x else 90,dimstyle="Standard",
-                             override=witness_style(p1,p2,0 if is_x else 1,edge,h,geometry),
+                             override=dimension_style(h),
                              dxfattribs={"layer":"DIM","color":1})
     # The numeral sits above its line. Outside arrows alone do not require
     # displacing a readable number into the next segment of a dimension chain.
@@ -240,12 +213,17 @@ def linear(space, p1, p2, dtype, side, row, ext, h, geometry, edge=None, along_s
         mid=Vec2(p1).lerp(Vec2(p2))
         text=(mid.x+along_shift,edge+.8*h) if is_x else (edge-.8*h,mid.y+along_shift)
         d.set_location(text,leader=False)
+    elif not is_x and distance < h*(1.1+.667*len(fmt(distance))):
+        # On a short vertical interval place the number beside its own arrows.
+        # Moving it upward would label the next interval in the same chain.
+        d.dimension.dxf.text_rotation=0
+        d.set_location((edge+h*(.55+.40*len(fmt(distance))),(p1[1]+p2[1])*.5),leader=False)
     elif narrow:
         offset = h*(1.5+.5*len(fmt(distance)))
         text = (max(p1[0],p2[0])+offset,edge+.9*h) if is_x else (edge-.9*h,max(p1[1],p2[1])+offset)
         d.set_location(text,leader=False)
     result = finish_dimension(d, h)
-    if narrow and along_shift is None:
+    if narrow and is_x and along_shift is None:
         block = result.get_geometry_block()
         limits = bbox.extents(block.query("MTEXT TEXT"))
         # Extend the existing line under the outside numeral, keeping it associated with its slot.
@@ -336,36 +314,6 @@ def discard_dimension(space, dim):
         space.doc.blocks.delete_block(name,safe=False)
 
 
-def local_linear(space, definition, hole, geometry, previous, h):
-    dtype=definition["type"]
-    axis=0 if dtype=="x" else 1
-    bounds=hole["bounds"]
-    feature=definition.get("feature","manual")
-    p1,p2=definition["p1"],definition["p2"]
-    lo,hi=bounds.extmin[1-axis],bounds.extmax[1-axis]
-    # Feature size and clearance occupy different lanes beside the same opening.
-    if feature=="opening_x_clearance":
-        positions=[(p1[1]+1.7*h),(p1[1]-1.7*h),hi+2*h,lo-2*h]
-    elif feature=="opening_y_clearance":
-        positions=[p1[0]+2*h,p1[0]-2*h,lo-2*h,hi+2*h]
-    else:
-        positions=[lo-1.9*h,hi+2*h,lo+2*h,hi-2*h]
-    for pos in positions:
-        if feature in ("opening_width","opening_height"):
-            support=[p for e in hole["edges"] for p in snap_points(e)]
-            p1,p2=[min((p for p in support if abs(p[axis]-end[axis])<1.e-5),
-                       key=lambda p:abs(pos-p[1-axis])) for end in (p1,p2)]
-        # A witness ending on the outer edge has a short CAD overhang. Only the
-        # baseline and the actual numeral must fit in solid-view territory.
-        baseline=[Vec2(p[0],pos) if axis==0 else Vec2(pos,p[1]) for p in (p1,p2)]
-        for shift in (None,0.,-.5*h,.5*h):
-            d=linear(space,p1,p2,dtype,None,1,bounds,h,geometry,edge=pos,along_shift=shift)
-            if clear_local_dimension(d,hole,geometry,previous,h,baseline):
-                return d
-            discard_dimension(space,d)
-    return None
-
-
 def local_radius_dimension(space, arc, specified, hole, geometry, previous, h):
     """Place the native radius leader beside a point on this arc in its own plane."""
     center = Vec2(arc.ocs().to_wcs(arc.dxf.center))
@@ -399,13 +347,13 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
     result,placements = [],[]
     used = Counter()
     chains={}
+    occupied={}
     details=[]
     # Regions, opening identity and measurement provenance come from the
     # reviewed geometry, never from user-supplied coordinates or IDs.
     specs=[{k:v for k,v in s.items() if k not in ("view_bounds","view_gap","opening_id","feature","chain")}
            for s in specs]
     # Manual dimensions in a projection use that view's datums as well.
-    view_rows=[s for s in features if s.get("view_bounds")]
     for s in specs:
         if "view" in s:
             target=next((v for v in views if v["view"]==s["view"]),None)
@@ -432,15 +380,18 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
             if not math.isfinite(float(s["offset_mm"])) or abs(float(s["offset_mm"]))<1e-6:
                 raise ValueError("斜向尺寸偏置 offset_mm 须为非零有限毫米值。")
             if s.get("placement")=="inside":
-                raise ValueError("aligned 当前使用下方或右方外标，内孔宽高可用 x/y 的 inside 模式。")
+                raise ValueError("斜向尺寸须外标；内孔的宽高可用 x/y 量取，由外轮廓引出。")
         elif s["type"] not in ("diameter","radius"):
             raise ValueError(f"不支持的原生尺寸类型 {s['type']}")
-        if s["type"] in ("x","y"):
-            for row in view_rows:
-                lo,hi=row["view_bounds"]
-                if row["type"]==s["type"] and all(lo[i]-1e-5<=s[p][i]<=hi[i]+1e-5
-                                                  for i in (0,1) for p in ("p1","p2")):
-                    s.update(view_bounds=row["view_bounds"],view_gap=row["view_gap"])
+        if s["type"] in ("x","y","aligned") and "view_bounds" not in s:
+            for v in views:
+                x,y=v["origin_mm"]
+                w,height=v["size_mm"]
+                if all(x-1.e-5<=s[p][0]<=x+w+1.e-5 and y-1.e-5<=s[p][1]<=y+height+1.e-5
+                       for p in ("p1","p2")):
+                    s["view_bounds"]=[[x,y,0],[x+w,y+height,0]]
+                    if s["type"] in ("x","y"):
+                        s["view_gap"]=view_gap(s["type"],v,views)
                     break
     manual_datums={(s["opening_id"],s["feature"]) for s in specs if "opening_id" in s
                    and s.get("feature") in ("opening_x_clearance","opening_y_clearance")}
@@ -465,6 +416,10 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
                 raise ValueError("直径或半径尺寸的中心、半径和方向未唯一对应到本件的实际圆或圆弧。")
             s["curve"]=curves[0]
         key=axis_key(s)
+        if s["type"] in ("x","y"):
+            # Former in-hole widths and edge offsets share the same exterior
+            # dimension when their measured interval and projection coincide.
+            key=axis_key({**s,"placement":"outside","opening_id":""})
         if key not in seen:
             specs.append(s)
             seen.add(key)
@@ -478,11 +433,20 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
             offset=float(definition["offset_mm"])
             if a.distance(b)<1e-6 or not math.isfinite(offset) or abs(offset)<1e-6:
                 raise ValueError("斜向标注的两端须不同，偏置 offset_mm 须为非零有限毫米值。")
-            offset,side=aligned_offset(a,b,offset,ext,h)
-            d=space.add_aligned_dim(a,b,offset,dimstyle="Standard",override=dimension_style(h),dxfattribs=attr)
-            # ezdxf constructs a rotated linear by default. Set DXF's true aligned
-            # subclass so edits preserve endpoint distance rather than a fixed angle.
-            d.dimension.dxf.dimtype=(d.dimension.dxf.dimtype & ~15) | 1
+            local=definition.get("view_bounds")
+            region=BoundingBox(local) if local else ext
+            offset,side=aligned_offset(a,b,offset,region,h)
+            tangent=(b-a).normalize()
+            normal=tangent.orthogonal()
+            outward=normal if offset>0 else -normal
+            p,q=(outer_witness_anchor(geometry,region,p,tangent,outward) for p in (a,b))
+            # At unequal outline depths the Euclidean distance of the projected
+            # witnesses differs from the feature length. A rotated native DIM
+            # measures their component on the original measurement axis exactly.
+            d=space.add_linear_dim(a+normal*offset,p,q,angle=tangent.angle_deg,
+                                   dimstyle="Standard",override=dimension_style(h),dxfattribs=attr)
+            if abs((q-p).dot(normal))<1.e-7:
+                d.dimension.dxf.dimtype=(d.dimension.dxf.dimtype & ~15) | 1
             result.append(finish_dimension(d,h))
             placements.append(side)
             continue
@@ -524,18 +488,17 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
         side = definition.get("side","bottom" if dtype=="x" else "right")
         if (dtype,side) not in (("x","bottom"),("x","top"),("y","left"),("y","right")):
             raise ValueError(f"不支持的标注方向 {dtype}/{side}")
-        if definition.get("placement")=="inside":
-            hole=local_opening(definition,openings,geometry)
-            local_dim=local_linear(space,definition,hole,geometry,result,h)
-            if local_dim is not None:
-                result.append(local_dim)
-                placements.append("inside")
-                continue
         side = "bottom" if dtype=="x" else "right"
         chain=definition.get("chain")
         row = definition.get("row",chains.get(chain,used[side]+1))
         if not isinstance(row,int) or row<1:
             raise ValueError("尺寸层级 row 须为从 1 开始的整数。")
+        axis=0 if dtype=="x" else 1
+        lo,hi=sorted((definition["p1"][axis],definition["p2"][axis]))
+        lanes=occupied.setdefault((side,str(definition.get("view_bounds",""))),{})
+        while any(min(hi,b)-max(lo,a)>1.e-5 for a,b in lanes.get(row,())):
+            row+=1
+        lanes.setdefault(row,[]).append((lo,hi))
         used[side]=max(used[side],row)
         if chain:
             chains[chain]=row
@@ -545,7 +508,9 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
         if definition.get("view_gap") is not None:
             spacing=min(3.8*h*row,.68*definition["view_gap"])
             edge=dim_bounds.extmin.y-spacing if dtype=="x" else dim_bounds.extmax.x+spacing
-        result.append(linear(space,definition["p1"],definition["p2"],dtype,side,row,dim_bounds,h,geometry,edge))
+        tangent,outward=((1,0),(0,-1)) if dtype=="x" else ((0,1),(1,0))
+        p1,p2=(outer_witness_anchor(geometry,dim_bounds,definition[k],tangent,outward) for k in ("p1","p2"))
+        result.append(linear(space,p1,p2,dtype,side,row,dim_bounds,h,geometry,edge))
         placements.append(side)
     return result, details, placements
 
@@ -645,6 +610,17 @@ def sheet_notes(part, spec, method, ext):
         values.append(tag + " " + size_text(size))
     else:
         values.append("正交视图" if method in ("views","projection") else "截面参考")
+    stock=spec.get("machine_size_mm",part.get("machine_size_mm"))
+    layout=spec.get("machine_layout",part.get("machine_layout"))
+    if stock is not None:
+        if (not isinstance(stock,(list,tuple)) or len(stock)!=2 or
+                any(type(v) not in (int,float) or not math.isfinite(v) or v<=0 for v in stock)):
+            raise ValueError("上机尺寸须为工艺资料给出的两个正数，单位 mm。")
+        if layout is not None and (not isinstance(layout,str) or not re.fullmatch(r"[1-9][0-9]*[:：][1-9][0-9]*",layout)):
+            raise ValueError("拼版标记按工艺单填写，例如 1:2。")
+        values.append("上机尺寸："+size_text(stock)+(f"（{layout}）" if layout else ""))
+    elif layout is not None:
+        raise ValueError("有拼版标记时须同时提供上机尺寸。")
     th = part.get("thickness_mm") or part.get("wall_mm")
     material = spec.get("material") or part.get("material") or "待填写"
     if th:
@@ -716,6 +692,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
     dim_font = doc.styles.new("SHEET_DIM_TEXT", dxfattribs={"font":"simsun.ttc", "width":.667})
     dim_font.set_extended_font_data("宋体")
     doc.linetypes.new("SHEET_DASH",dxfattribs={"description":"Dashed","pattern":[4,2.8,-1.2]})
+    doc.linetypes.new("CREASE_DASH",dxfattribs={"description":"Crease centerline","pattern":[4,2.8,-1.2]})
     for name, aci in [("FRAME",7),("TITLE_VALUES",7),("DIM",1),("INFO",7)]:
         doc.layers.new(name,dxfattribs={"color":aci})
     specs = {str(p["id"]):p for p in job.get("parts",[])}
@@ -791,6 +768,8 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         # perforated insert can otherwise print with very different numeral sizes.
         paper_text=4.5
         dim_h=1.55*h
+        gaps=[v["view_gap"] for v in features if v.get("view_gap") is not None]
+        height_cap=math.inf
         for attempt in range(12):
             dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),drawn,ext,dim_h,flat,features,openings,part.get("views",[]))
             collisions=label_overlap(dims)
@@ -806,11 +785,14 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             # 40 mm) and a 7 mm corridor between the figure and its note.
             scale=max(body.size.x/(297-28-7-note_width), body.size.y/(196-47),30*h/210)
             height=210*scale
-            if abs(dim_h/scale-paper_text)<.025 or attempt==11:
+            if gaps and (collisions or line_conflicts):
+                height_cap=min(height_cap,.35*min(gaps))
+            desired=min(paper_text*scale,height_cap)
+            if abs(dim_h-desired)<.025*scale or attempt==11:
                 break
             for d in dims:
                 discard_dimension(space,d)
-            dim_h=paper_text*scale
+            dim_h=desired
         marks,mark_report=add_flute_mark(space,part,spec,names,drawn,dims,h)
         drawn+=view_labels+dims+marks
         width=297*scale
