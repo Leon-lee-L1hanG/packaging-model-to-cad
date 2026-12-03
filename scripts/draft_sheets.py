@@ -17,7 +17,9 @@ from ezdxf.math import BoundingBox, Matrix44, Vec2, intersection_line_line_2d, i
 from drafting_linework import prepare_paths
 from drafting_features import aligned_endpoint, arc_angle, axis_key, check_point, derived, snap_points
 from drafting_openings import internal_openings, opening_dimensions
-from flute_marks import add_flute_mark, flute_note
+from flute_marks import add_flute_mark
+from title_logo import add_title_logo
+from title_profile import effective_title_values
 
 
 def data(value):
@@ -112,13 +114,24 @@ def clone(space, entity, name):
     return e
 
 
-def draw_frame(space, x, w, h, labels):
-    """Redraw the landscape paper grid and fixed captions; all value cells stay empty."""
+def draw_frame(space, x, w, h, labels, values, page, total):
+    """Draw the reference title grid and fit supplied values to their own cells."""
     def point(u, v):
         return (x + u*w/297., v*h/210.)
 
     def segment(x1, y1, x2, y2):
         space.add_line(point(x1,y1),point(x2,y2),dxfattribs={"layer":"FRAME","color":7})
+
+    def cell_text(value, left, right, y):
+        if not value:
+            return
+        text = space.add_mtext(note_text([value]), dxfattribs={
+            "layer":"TITLE_VALUES", "color":7, "style":"SHEET_DIM_TEXT",
+            "insert":point((left+right)/2,y), "attachment_point":5, "char_height":2.8*h/210.})
+        measured = bbox.extents([text]).size.x
+        available = (right-left-1.6)*w/297.
+        if measured > available:
+            text.dxf.char_height *= available/measured
 
     for lx,ly,rx,ry in [(0,0,297,210),(10,10,287,200)]:
         segment(lx,ly,rx,ly)
@@ -142,11 +155,26 @@ def draw_frame(space, x, w, h, labels):
                 ("单位",273.3763,36.8456),("比例",273.3763,30.8456),
                 ("版本",273.3763,24.8456),("共     页",271.5375,19.0899),
                 ("第     页",271.5114,13.1422)]
+        if values.get("pagination") == "auto":
+            fields=fields[:-2] + [(label,u,v) for v in (19,13) for label,u in
+                                  (("共" if v==19 else "第",272.3),("页",284.3))]
         for value,u,v in fields:
-            align = TextEntityAlignment.MIDDLE_LEFT if value.endswith("页") else TextEntityAlignment.MIDDLE_CENTER
+            align = TextEntityAlignment.MIDDLE_LEFT if " " in value else TextEntityAlignment.MIDDLE_CENTER
             entity=plain_text(space,value,point(u,v),3*h/210.,"FRAME",align)
             entity.dxf.color=3
             entity.dxf.width=.667
+    cells = [
+        ("customer",162,192,37), ("product_model",162,192,31),
+        ("drawing_title",207,236,37), ("drawing_number",207,236,31),
+        ("drawn_by",162,175,25), ("checked_by",162,175,19), ("sales_by",162,175,13),
+        ("change_1",202.5,236,25), ("change_2",202.5,236,19), ("change_3",202.5,236,13),
+        ("unit",277.5,287,37), ("scale",277.5,287,31), ("revision",277.5,287,25)]
+    for field, left, right, y in cells:
+        cell_text(values.get(field),left,right,y)
+    if values.get("pagination") == "auto":
+        cell_text(str(total),274.3,282.3,19)
+        cell_text(str(page),274.3,282.3,13)
+    add_title_logo(space,x,w,h)
     return [*point(147,10),*point(287,40)]
 
 
@@ -580,7 +608,7 @@ def projection_dimensions(part, geometry, names):
     return result
 
 
-def sheet_notes(part, spec, method, ext, warnings):
+def sheet_notes(part, spec, method, ext):
     flat = method not in ("views","projection","section")
     formed = spec.get("formed_size_mm") or part.get("outside_mm")
     if not formed and not flat:
@@ -605,20 +633,9 @@ def sheet_notes(part, spec, method, ext, warnings):
         material += "，厚 " + fmt(th) + " mm"
     qty = part.get("quantity",spec.get("quantity"))
     name = spec.get("name") or part.get("name") or part["id"]
-    lines = ["品名："+name, "规格："+values[0], *values[1:], "材质："+material,
-             "数量："+(str(qty) if qty is not None else "待填写")]
-    direction = flute_note(part, spec)
-    if direction:
-        lines.append(direction)
-    details = (as_lines(spec.get("notes") or part.get("notes")) + as_lines(part.get("geometry_basis") or part.get("basis"))
-               + as_lines(part.get("process_basis")) + list(warnings))
-    if method in ("sleeve","cap") and part.get("template_confirmed") and part.get("compensation_recorded"):
-        details.append("已按所给工艺参数展开，实物打样待验证。")
-    if not flat:
-        details.append("视图仅用于形状核对；下料展开需另行确定。")
-    unique = list(dict.fromkeys(details))
-    lines += ["备注："+(unique[0] if unique else "待填写")]+unique[1:]
-    return lines
+    notes = as_lines(spec.get("notes", part.get("notes")))
+    return ["品名："+name, "规格："+values[0], *values[1:], "材质："+material,
+            "数量："+(str(qty) if qty is not None else "待填写"), "备注："+"\n".join(notes)]
 
 
 def label_overlap(dimensions):
@@ -670,6 +687,7 @@ def dimension_line_collisions(dims, geometry, height):
 
 def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
     report, job = data(geometry_report),data(job)
+    title_values = effective_title_values(job)
     source = ezdxf.readfile(geometry_dxf)
     if source.units!=4 or str(report.get("units","mm")).lower()!="mm":
         raise ValueError("几何图和报告均须以毫米为单位。")
@@ -680,7 +698,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
     dim_font = doc.styles.new("SHEET_DIM_TEXT", dxfattribs={"font":"simsun.ttc", "width":.667})
     dim_font.set_extended_font_data("宋体")
     doc.linetypes.new("SHEET_DASH",dxfattribs={"description":"Dashed","pattern":[4,2.8,-1.2]})
-    for name, aci in [("FRAME",7),("DIM",1),("INFO",7)]:
+    for name, aci in [("FRAME",7),("TITLE_VALUES",7),("DIM",1),("INFO",7)]:
         doc.layers.new(name,dxfattribs={"color":aci})
     specs = {str(p["id"]):p for p in job.get("parts",[])}
     geometry = {}
@@ -762,7 +780,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             if line_conflicts:
                 warnings.append("有尺寸文字与图线相交，需复核标注位置。")
             body=bbox.extents(drawn+view_labels+dims)
-            rows,note_width,note_height,note_extent=note_layout(sheet_notes(part,spec,method,ext,warnings))
+            rows,note_width,note_height,note_extent=note_layout(sheet_notes(part,spec,method,ext))
             # Paper margins are 14 mm; keep the figure above the title (top at
             # 40 mm) and a 7 mm corridor between the figure and its note.
             scale=max(body.size.x/(297-28-7-note_width), body.size.y/(196-47),30*h/210)
@@ -785,7 +803,8 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             "layer":"INFO","color":7,"style":"SHEET_DIM_TEXT","insert":anchor,"attachment_point":1,
             "width":note_width*scale,"char_height":note_height*scale,
             "line_spacing_style":2,"line_spacing_factor":1.0})
-        title=draw_frame(space,x,width,height,bool(job.get("title_labels",True)))
+        title=draw_frame(space,x,width,height,bool(job.get("title_labels",True)),title_values,
+                         len(sheets)+1,len(report["parts"]))
         sheets.append({"id":key,"method":method,"source_solids":part.get("source_solids",[]),
             "frame_mm":[x,0,x+width,height],"title_mm":title,"translation_mm":[dx,dy],
             "dimension_values_mm":[d.get_measurement() for d in dims],"node_check":checks,

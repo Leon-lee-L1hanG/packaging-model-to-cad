@@ -58,4 +58,22 @@ python scripts/model_geometry.py scene.step job.json work/parts.dxf --report wor
 
 平板与展开图在材料内部自动选择避开孔、切口、折线和标注的位置。需要指定位置时，`flute.center_mm` 为展开图的局部平面坐标。多视或剖面图还要在 `flute.view` 中选定 `front`、`top`、`right` 或 `section`，并给出相对于该视图左下角的 `center_mm`，以明确符号所在的实际材料面。报告中的 `flute_mark` 记录符号、角度、依据、图层和排版平移前的中心。裁切导出只选加工图层。
 
-默认题签保留格线和固定栏名，填写值由下载者自行补全。历史作业若显式设了 `"title_labels": false`，改为 `true` 或删除该项即可恢复栏名。公共题签不带企业 Logo。图形旁的品名、材料、数量和工艺备注照常生成。
+## 题签和本机设置
+
+每框使用原图的优纳伯矢量 Logo 和固定栏名。可填客户名称、产品型号、图纸名称、图纸编码、制图人、审核人、业务员、单位、比例、版本，以及变更1至变更3。页码设为“自动”时按本文件实际框数填写“共几页、第几页”。比例按用户提供的值填写。历史作业中的 `"title_labels": false` 可改为 `true` 或删除，以恢复固定栏名。
+
+```sh
+python scripts/draw.py title-profile
+python scripts/draw.py title-profile --set 制图人 张工 --set 页码 自动
+python scripts/draw.py title-profile --clear 制图人
+```
+
+命令返回本机配置路径及当前值。Windows 默认保存于 `%LOCALAPPDATA%/packaging-model-to-cad/title-profile.json`，macOS 使用当前用户的 Application Support，Linux 使用用户配置目录。需要在同一账户下区分工作环境时，可将 `PACKAGING_CAD_CONFIG_DIR` 指向独立目录的绝对路径。更新后的字段从下次生成起生效。已有 DWG 如需采用新值，可按原作业单生成新版本。
+
+仅本次使用的值写在作业单顶层。例如下面的设置在本次图上填写图号并将审核人留空，之后的作业继续读取本机设置。
+
+```json
+{"title_values": {"图纸编码": "PK-012", "审核人": ""}}
+```
+
+图形旁的制造备注独立于右下题签。同一件的 `notes` 可写一段文字或多行数组，省略时“备注：”一栏留空。瓦楞方向在材料内部以图形符号表示。

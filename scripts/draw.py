@@ -9,10 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-import ezdxf
-from draft_sheets import draft_sheets
-from dwg_io import check_process_styles, write_dwg
-from model_geometry import digest, inventory, prepare_geometry
+from title_profile import FIELDS, load_profile, profile_path, update_profile
 
 
 def write_json(path, value):
@@ -58,6 +55,8 @@ def step_input(path):
 
 
 def export_ics(source, target):
+    from model_geometry import digest, inventory
+
     if os.name != "nt" or source.suffix.lower() != ".ics" or not source.is_file():
         raise ValueError("export-ics 需要 Windows、已注册的 CAXA 3D 和现有 .ics 场景。")
     if target.suffix.lower() not in (".step", ".stp"):
@@ -84,6 +83,11 @@ def export_ics(source, target):
 
 
 def build(args):
+    import ezdxf
+    from draft_sheets import draft_sheets
+    from dwg_io import check_process_styles, write_dwg
+    from model_geometry import digest, prepare_geometry
+
     source = step_input(args.step)
     target = args.output.resolve()
     if target.suffix.lower() not in (".dxf", ".dwg"):
@@ -156,12 +160,27 @@ def main():
     native = cmds.add_parser("export-ics", help="Use CAXA 3D on Windows to export STEP.")
     native.add_argument("source", type=Path)
     native.add_argument("output", type=Path)
+    profile = cmds.add_parser("title-profile", help="查看或更新后续出图使用的本机图幅信息。",
+                              epilog="可用字段：" + "、".join(names[0] for names in FIELDS.values()))
+    profile.add_argument("--set", dest="assignments", metavar=("字段","值"), nargs=2, action="append",
+                         default=[], help="保存一个字段；可重复使用。")
+    profile.add_argument("--clear", dest="removals", metavar="字段", action="append",
+                         default=[], help="清空一个已保存的字段；可重复使用。")
     args = parser.parse_args()
     if args.command == "build":
         result = build(args)
     elif args.command == "export-ics":
         result = export_ics(args.source, args.output)
+    elif args.command == "title-profile":
+        path = profile_path()
+        if args.assignments or args.removals:
+            values = update_profile(path, args.assignments, args.removals)
+        else:
+            values = load_profile(path)
+        result = {"profile": str(path), "title_values": values}
     else:
+        from model_geometry import inventory
+
         result = inventory(step_input(args.step))
         if args.output:
             if args.output.suffix.lower() != ".json":

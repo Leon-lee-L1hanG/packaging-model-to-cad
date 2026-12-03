@@ -8,6 +8,7 @@ import tempfile
 import re
 
 import ezdxf
+from title_logo import BLOCK_NAME, logo_signature
 
 
 def check_process_styles(doc):
@@ -140,6 +141,7 @@ def _signature(path):
     def vec(point):
         return tuple(round(float(v), 5) for v in point)
     data = Counter()
+    logo = logo_signature(doc)
     for ent in doc.modelspace():
         kind, d = ent.dxftype(), ent.dxf
         layer = doc.layers.get(d.layer)
@@ -170,13 +172,15 @@ def _signature(path):
                     round(d.height,5), round(d.rotation % 360,5), d.get("tag","") if kind=="ATTDEF" else "")
         elif kind == "MTEXT":
             spec = (vec(d.insert), ent.plain_text(), round(d.char_height,5), d.attachment_point,
-                    d.style.casefold(), round(d.width,5), round(d.line_spacing_factor,5),
+                    d.style.casefold(), round(d.width or 0.,5), round(d.line_spacing_factor,5),
                     d.line_spacing_style, vec(ent.get_text_direction().normalize()))
         elif kind == "SPLINE":
             spec = (d.degree,tuple(vec(p) for p in ent.control_points),tuple(vec(p) for p in ent.fit_points),
                     tuple(round(float(k),8) for k in ent.knots),tuple(round(float(w),8) for w in ent.weights))
         elif kind == "INSERT":
             spec = (d.name,vec(d.insert),tuple((a.dxf.tag,a.dxf.text) for a in ent.attribs))
+            if d.name == BLOCK_NAME:
+                spec += (vec((d.xscale,d.yscale,d.zscale)),round(d.rotation%360,5),vec(d.extrusion),logo)
         else:
             raise ValueError(f"新增图元 {kind} 需要扩展 DWG 回读校验。")
         data[base + (spec,)] += 1

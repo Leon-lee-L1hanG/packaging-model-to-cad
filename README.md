@@ -1,6 +1,6 @@
 # 包装模型出 CAD 打样图
 
-将三维包装模型分件，输出一个可编辑的 DWG 或 DXF。各件横向并排，保留刀线、折线和原生尺寸。右下题签保留框线、格子及“客户名称、图纸编码、版本”等固定栏名。所有填写值留空，使用者可在 CAD 中补填。
+将三维包装模型分件，输出一个可编辑的 DWG 或 DXF。各件横向并排，保留刀线、折线和原生尺寸。右下题签含优纳伯 UNI-PACKING 标识、格线和固定栏名。首次使用时，制图人、客户名称、图号等填写格默认空白。
 
 可直接下载[原创示例 DWG](examples/fixture.dwg)。[源模型](examples/fixture.step)含六个实体。[作业单](examples/job.json)选择挡板、围框、开槽盖、阶梯衬垫和手挽孔侧板，排成五框。每框的制造说明可双击一个多行文本整体编辑。开槽盖下方依次标 16、6、100、6、16 mm，右方标 19、74、19 mm，总宽 144 mm、总高 112 mm。在件内，围框和箱体侧板显示竖向楞纹，盖片显示万向符号 `#!`。手挽孔宽 44 mm、高 12 mm，规格与定位在侧板内就近标。
 
@@ -19,6 +19,8 @@ python scripts/draw.py build examples/fixture.step examples/job.json output/exam
 
 可以这样告诉 Agent
 
-> 使用 packaging-model-to-cad 读取我的包装模型，按实际包装件出一份打样 DWG。常规尺寸标在下方和右方，手挽孔在板内就近标。每个瓦楞件按工艺依据在件内标出楞向。保留图框和固定栏名，题签填写值留空。核对刀线端点、孔槽、压线和尺寸。
+> 使用 packaging-model-to-cad 读取我的包装模型，按实际包装件出一份打样 DWG。以后制图人用张工，保存到本机。从这份图开始使用这个名字。备注留空。
+
+同事可直接告诉 Agent 更新或清空某栏。每次出图都会读取当前用户的最新设置。只用于一份订单的客户名或图号可以填进作业单。[题签字段和命令](references/job.md)
 
 STEP/STP 走本地几何引擎。ICS 原生读取需要 Windows 和已安装的 CAXA 3D。DWG 输出需要 AutoCAD Core Console 或 ODA File Converter。依赖、其他输入方式和验图步骤见 [SKILL.md](SKILL.md)。

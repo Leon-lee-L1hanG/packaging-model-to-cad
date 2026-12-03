@@ -90,20 +90,6 @@ def _flute_spec(part, spec):
     return flute
 
 
-def flute_note(part, spec):
-    flute = _flute_spec(part, spec)
-    if flute is None:
-        return None
-    if flute["symbol"] == "omni":
-        return "瓦楞方向：万向（可任意方向取料）"
-    angle = flute["angle_deg"] % 180.
-    if math.isclose(angle, 90., abs_tol=1e-8):
-        return "瓦楞方向：向上（沿图面竖向）"
-    if math.isclose(angle, 0., abs_tol=1e-8):
-        return "瓦楞方向：横向（沿图面水平方向）"
-    return f"瓦楞方向：自图面水平向右逆时针 {angle:g}°"
-
-
 def _outline_segments(entities, sagitta):
     segments = []
     for e in entities:
