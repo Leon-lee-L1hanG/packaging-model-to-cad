@@ -441,7 +441,7 @@ def prepare_geometry(step_path, job, out_dxf):
         layers={role:f"{prefix}_{role}" for role in ("CUT","FOLD","VIEW","HIDDEN","SECTION","NOTES")}
         for role,layer in layers.items():
             style="FOLD_DASH" if role in ("FOLD","HIDDEN") else "CONTINUOUS"
-            drawing.add_layer(layer,color=8 if role=="HIDDEN" else 7,linetype=style)
+            drawing.add_layer(layer,color={"HIDDEN":8,"FOLD":1}.get(role,7),linetype=style)
         try:
             info=draw_part(drawing,spec,[solids[i-1] for i in indices],layers)
         except ValueError as exc:

@@ -12,10 +12,12 @@
 git clone https://github.com/Leon-lee-L1hanG/packaging-model-to-cad.git
 cd packaging-model-to-cad
 python -m pip install -r requirements.txt
-python scripts/draw.py build examples/fixture.step examples/job.json output/example.dxf
+python scripts/draw.py build examples/fixture.step examples/job.json output/example.dxf --machine-paths output/paths
 ```
 
-给 Agent 的一句话指令：
+这条命令同时生成五框工程图和四个可展开件的机用 DXF。工程图上的半径在弧旁标注，尺寸用宋体。给打样机导入 `output/paths` 里的单件 DXF，并对照同目录的 `manifest.json` 核对数量和毫米单位。切刀对应白色实线层 `CUT`，压轮对应红色虚线层 `FOLD`。成型剖视、图框、尺寸及楞向留在工程图中。
+
+可以这样告诉 Agent
 
 > 使用 packaging-model-to-cad 读取我的包装模型，按实际包装件出一份打样 DWG。常规尺寸标在下方和右方，手挽孔在板内就近标。每个瓦楞件按工艺依据在件内标出楞向。保留图框和固定栏名，题签填写值留空。核对刀线端点、孔槽、压线和尺寸。
 

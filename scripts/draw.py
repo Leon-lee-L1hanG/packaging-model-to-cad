@@ -1,5 +1,6 @@
 """Run a packaging model through the skill, publishing a drawing only after readback."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -8,8 +9,9 @@ import subprocess
 import sys
 import tempfile
 
+import ezdxf
 from draft_sheets import draft_sheets
-from dwg_io import write_dwg
+from dwg_io import check_process_styles, write_dwg
 from model_geometry import digest, inventory, prepare_geometry
 
 
@@ -22,7 +24,7 @@ def require_new(path):
         raise FileExistsError(f"输出已存在，请使用新文件名：{path}")
 
 
-def publish(files):
+def publish(files, complete_dir=None):
     # All staged files live under the destination directory. Link without replacing
     # an existing file, then let TemporaryDirectory discard the staging names.
     created = []
@@ -39,6 +41,10 @@ def publish(files):
                         shutil.copyfileobj(src, dest)
                 continue
             created.append(final)
+        if complete_dir:
+            staged_dir, final_dir = complete_dir
+            require_new(final_dir)
+            os.rename(staged_dir, final_dir)
     except Exception:
         for path in reversed(created):
             path.unlink(missing_ok=True)
@@ -85,30 +91,52 @@ def build(args):
     report = target.with_suffix(target.suffix + ".json")
     for path in (target, report):
         require_new(path)
+    machine_dir = args.machine_paths.absolute() if args.machine_paths else None
+    if machine_dir is not None:
+        require_new(machine_dir)
+        machine_dir = machine_dir.resolve()
+        if any(path == machine_dir or path in machine_dir.parents or machine_dir in path.parents
+               for path in (target,report)):
+            raise ValueError("请将加工路径目录与工程图、报告放在独立位置。")
     job = json.loads(args.job.read_text(encoding="utf-8-sig"))
     if not isinstance(job, dict) or type(job.get("title_labels", True)) is not bool:
         raise ValueError("作业单应为 JSON 对象；可选 title_labels 只接受 true 或 false。")
     if not job.get("step_sha256"):
         raise ValueError("请将 inspect 返回的 step_sha256 加入作业单，绑定本次选件的模型版本。")
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-        stage = Path(tmp)
+    with ExitStack() as cleanup:
+        stage = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=target.parent)))
         geometry = stage / "geometry.dxf"
         dxf = stage / "sheet.dxf"
         geom_info = prepare_geometry(source, job, geometry)
         sheet_info = draft_sheets(geometry, geom_info, job, dxf)
+        path_counts = check_process_styles(ezdxf.readfile(dxf))
+        complete_dir = None
+        path_report = None
+        if machine_dir is not None:
+            from machine_paths import export_machine_paths
+            machine_dir.parent.mkdir(parents=True, exist_ok=True)
+            staging_parent = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=machine_dir.parent)))
+            staged_dir = staging_parent / "paths"
+            path_report = export_machine_paths(dxf, geom_info, sheet_info, staged_dir, geometry)
+            complete_dir = (staged_dir, machine_dir)
         final = dxf
         native = None
         if target.suffix.lower() == ".dwg":
             final = stage / "sheet.dwg"
             native = write_dwg(dxf, final, args.acad, args.oda)
         manifest = {"drawing_sha256": digest(final), "geometry": geom_info, "drawing": sheet_info,
-                    "dwg_readback": native}
+                    "process_entity_counts":path_counts, "dwg_readback": native}
+        if path_report is not None:
+            manifest["machine_paths"] = path_report
         staged_report = stage / "report.json"
         write_json(staged_report, manifest)
-        publish([(staged_report, report), (final, target)])
-    return {"drawing": str(target), "report": str(report), "sheets": len(sheet_info["sheets"]),
-            "native_dimensions": sheet_info["native_dimensions"]}
+        publish([(staged_report, report), (final, target)], complete_dir)
+    result = {"drawing": str(target), "report": str(report), "sheets": len(sheet_info["sheets"]),
+              "native_dimensions": sheet_info["native_dimensions"]}
+    if machine_dir is not None:
+        result["machine_paths"] = str(machine_dir)
+    return result
 
 
 def main():
@@ -123,6 +151,8 @@ def main():
     draw.add_argument("output", type=Path)
     draw.add_argument("--acad", help="Path to accoreconsole.exe (or set ACCORECONSOLE).")
     draw.add_argument("--oda", help="Path to ODAFileConverter (or set ODA_FILE_CONVERTER).")
+    draw.add_argument("--machine-paths", type=Path, metavar="NEW_DIRECTORY",
+                      help="Also write local-origin CUT/FOLD-only DXFs for the flat components.")
     native = cmds.add_parser("export-ics", help="Use CAXA 3D on Windows to export STEP.")
     native.add_argument("source", type=Path)
     native.add_argument("output", type=Path)

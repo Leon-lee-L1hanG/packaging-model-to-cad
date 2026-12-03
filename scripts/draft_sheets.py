@@ -11,7 +11,7 @@ import unicodedata
 import ezdxf
 from ezdxf import bbox, zoom
 from ezdxf.enums import TextEntityAlignment
-from ezdxf.math import BoundingBox, Matrix44, Vec2, is_point_in_polygon_2d
+from ezdxf.math import BoundingBox, Matrix44, Vec2, intersection_line_line_2d, is_point_in_polygon_2d
 
 from drafting_linework import prepare_paths
 from drafting_features import aligned_endpoint, arc_angle, axis_key, check_point, derived, snap_points
@@ -65,7 +65,7 @@ def plain_text(space, s, point, h, layer, align=TextEntityAlignment.LEFT):
 def layer(doc, name, role):
     if name in doc.layers:
         return
-    doc.layers.new(name, dxfattribs={"color":8 if role=="HIDDEN" else 7,
+    doc.layers.new(name, dxfattribs={"color":{"HIDDEN":8,"FOLD":1}.get(role,7),
                    "linetype":"SHEET_DASH" if role in ("FOLD","HIDDEN") else "CONTINUOUS"})
 
 
@@ -122,7 +122,7 @@ def draw_frame(space, x, w, h, labels):
 
 def dimension_style(h):
     return {"dimscale":1,"dimlfac":1,"dimdec":1,"dimzin":8,"dimrnd":1e-6,"dimdsep":46,
-            "dimclrd":1,"dimclre":1,"dimclrt":7,"dimtxt":h,"dimtxsty":"SHEET_TEXT",
+            "dimclrd":1,"dimclre":1,"dimclrt":7,"dimtxt":h,"dimtxsty":"SHEET_DIM_TEXT",
             "dimasz":.42*h,"dimgap":.22*h,"dimexo":.16*h,"dimexe":.25*h,
             "dimtad":1,"dimtih":0,"dimtoh":0,"dimblk":"","dimtsz":0}
 
@@ -163,7 +163,7 @@ def witness_style(p1,p2,axis,edge,h,geometry):
     return style
 
 
-def linear(space, p1, p2, dtype, side, row, ext, h, geometry, edge=None):
+def linear(space, p1, p2, dtype, side, row, ext, h, geometry, edge=None, along_shift=None):
     is_x = dtype == "x"
     distance = abs(p2[0]-p1[0]) if is_x else abs(p2[1]-p1[1])
     if distance <= 1e-7:
@@ -175,13 +175,19 @@ def linear(space, p1, p2, dtype, side, row, ext, h, geometry, edge=None):
     d = space.add_linear_dim(base,p1,p2,angle=0 if is_x else 90,dimstyle="Standard",
                              override=witness_style(p1,p2,0 if is_x else 1,edge,h,geometry),
                              dxfattribs={"layer":"DIM","color":1})
-    narrow = distance < h*(1.4+.66*len(fmt(distance)))
-    if narrow:
+    # The numeral sits above its line. Outside arrows alone do not require
+    # displacing a readable number into the next segment of a dimension chain.
+    narrow = distance < h*(.2+.667*len(fmt(distance)))
+    if along_shift is not None:
+        mid=Vec2(p1).lerp(Vec2(p2))
+        text=(mid.x+along_shift,edge+.8*h) if is_x else (edge-.8*h,mid.y+along_shift)
+        d.set_location(text,leader=False)
+    elif narrow:
         offset = h*(1.5+.5*len(fmt(distance)))
         text = (max(p1[0],p2[0])+offset,edge+.9*h) if is_x else (edge-.9*h,max(p1[1],p2[1])+offset)
         d.set_location(text,leader=False)
     result = finish_dimension(d, h)
-    if narrow:
+    if narrow and along_shift is None:
         block = result.get_geometry_block()
         limits = bbox.extents(block.query("MTEXT TEXT"))
         # Extend the existing line under the outside numeral, keeping it associated with its slot.
@@ -249,6 +255,16 @@ def clear_local_dimension(dim, hole, geometry, previous, h, baseline=()):
     points=[Vec2(a,b) for a in (label.extmin.x,label.extmax.x) for b in (label.extmin.y,label.extmax.y)]
     points.extend(baseline)
     key=dim.dxf.handle
+    # A label wholly beyond a neighboring crease does not intersect that
+    # crease, but belongs to the wrong panel. Check sightlines from the opening.
+    center=Vec2(hole["bounds"].center)
+    folds=[(Vec2(e.dxf.start),Vec2(e.dxf.end)) for e in geometry
+           if e.dxftype()=="LINE" and e not in hole["edges"] and e not in hole["outer"]["edges"]]
+    for point in points:
+        for segment in folds:
+            hit=intersection_line_line_2d((center,point),segment,virtual=False)
+            if hit is not None and hit.distance(point)>1e-5 and hit.distance(center)>1e-5:
+                return False
     return (all(is_point_in_polygon_2d(p,hole["outer"]["polygon"],abs_tol=1e-5)>=0 for p in points)
             and not any(key in pair for pair in label_overlap(previous+[dim]))
             and not any(issue["dimension"]==key or key in issue["intersecting_entities"]
@@ -281,41 +297,44 @@ def local_linear(space, definition, hole, geometry, previous, h):
             support=[p for e in hole["edges"] for p in snap_points(e)]
             p1,p2=[min((p for p in support if abs(p[axis]-end[axis])<1.e-5),
                        key=lambda p:abs(pos-p[1-axis])) for end in (p1,p2)]
-        d=linear(space,p1,p2,dtype,None,1,bounds,h,geometry,edge=pos)
         # A witness ending on the outer edge has a short CAD overhang. Only the
         # baseline and the actual numeral must fit in solid-view territory.
         baseline=[Vec2(p[0],pos) if axis==0 else Vec2(pos,p[1]) for p in (p1,p2)]
-        if clear_local_dimension(d,hole,geometry,previous,h,baseline):
-            return d
-        discard_dimension(space,d)
+        for shift in (None,0.,-.5*h,.5*h):
+            d=linear(space,p1,p2,dtype,None,1,bounds,h,geometry,edge=pos,along_shift=shift)
+            if clear_local_dimension(d,hole,geometry,previous,h,baseline):
+                return d
+            discard_dimension(space,d)
     return None
 
 
-def outer_arc_label(arc, center, radius, specified, ext, h, geometry):
-    """Pick a short ray hitting the actual arc and ending on a bottom or right lane."""
-    angles=[specified] if specified is not None else [330,300,315,0,270,30,60,240,arc_angle(arc)]
-    valid=[a for a in angles if arc_angle(arc,a) is not None]
-    choices=[]
-    for angle in valid:
-        ray=Vec2.from_deg_angle(angle)
-        for component,delta,side in [(ray.x,ext.extmax.x+4*h-center.x,"right"),
-                                    (-ray.y,center.y-ext.extmin.y+4*h,"bottom")]:
-            if component>1e-6:
-                distance=max(radius+2.3*h,delta/component)
-                painted=0.
-                for e in geometry:
-                    if e.dxftype()!="LINE":
-                        continue
-                    a,b=Vec2(e.dxf.start)-center,Vec2(e.dxf.end)-center
-                    if max(abs(a.det(ray)),abs(b.det(ray)))<1e-5:
-                        near,far=sorted((a.dot(ray),b.dot(ray)))
-                        painted+=max(0.,min(distance,far)-max(radius,near))
-                choices.append((painted,distance,side,center+ray*distance))
-    if choices:
-        _,_,side,point=min(choices,key=lambda item:item[:2])
-        return point,side,False
-    ray=Vec2.from_deg_angle(valid[0])
-    return center+ray*(radius+2*h),"right",True
+def local_radius_dimension(space, arc, specified, hole, geometry, previous, h):
+    """Place the native radius leader beside a point on this arc in its own plane."""
+    center = Vec2(arc.ocs().to_wcs(arc.dxf.center))
+    if specified is not None:
+        directions = [Vec2.from_deg_angle(specified)]
+    else:
+        span = (arc.dxf.end_angle - arc.dxf.start_angle) % 360
+        angles = [arc.dxf.start_angle + span * fraction for fraction in (.66, .34, .50, .17, .83)]
+        directions = [(Vec2(p) - center).normalize() for p in arc.vertices(angles)]
+    style = {**dimension_style(h), "dimtmove": 1, "dimtoh": 1, "dimtofl": 0}
+    for clearance in (.75, 1.3, 2.):
+        for direction in directions:
+            mark = center + direction * (arc.dxf.radius + h * clearance)
+            item = space.add_radius_dim(center, radius=arc.dxf.radius, location=mark,
+                dimstyle="Standard", override=style, dxfattribs={"layer":"DIM", "color":1})
+            radial = finish_dimension(item, h)
+            if hole is not None:
+                clear = clear_local_dimension(radial, hole, geometry, previous, h)
+            else:
+                key = radial.dxf.handle
+                clear = (not any(key in pair for pair in label_overlap(previous + [radial])) and
+                         not any(issue["dimension"] == key or key in issue["intersecting_entities"]
+                                 for issue in dimension_line_collisions(previous + [radial], geometry, h)))
+            if clear:
+                return radial
+            discard_dimension(space, radial)
+    raise ValueError("圆弧周围放不下可读的半径尺寸，请调整视图或指定实际弧上的 angle。")
 
 
 def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
@@ -325,7 +344,7 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
     details=[]
     # Regions, opening identity and measurement provenance come from the
     # reviewed geometry, never from user-supplied coordinates or IDs.
-    specs=[{k:v for k,v in s.items() if k not in ("view_bounds","opening_id","feature","chain")}
+    specs=[{k:v for k,v in s.items() if k not in ("view_bounds","view_gap","opening_id","feature","chain")}
            for s in specs]
     for s in specs:
         if s.get("placement","outside") not in ("inside","outside"):
@@ -376,38 +395,12 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
                   and arc_angle(e,definition.get("angle")) is not None]
             if len(arcs)!=1:
                 raise ValueError("半径标注的中心、半径和方向未唯一指向实际圆弧。")
-            r=arcs[0].dxf.radius
-            angle=arc_angle(arcs[0],definition.get("angle"))
             hole=next((hole for hole in openings if arcs[0] in hole["edges"]),None)
-            local=hole is not None and definition.get("placement")!="outside"
             if definition.get("placement")=="inside" and not hole:
                 raise ValueError("内部半径尺寸须取自闭合内孔的圆弧。")
-            if local:
-                mark=center+Vec2.from_deg_angle(angle,r+2.3*h)
-                side,jog="inside",False
-            else:
-                mark,side,jog=outer_arc_label(arcs[0],center,r,definition.get("angle"),ext,h,geometry)
-            d=space.add_radius_dim(center,radius=r,location=mark,dimstyle="Standard",
-                                   override={**dimension_style(h),"dimtmove":1,"dimtoh":1},dxfattribs=attr)
-            radial=finish_dimension(d,h)
-            if local and not clear_local_dimension(radial,hole,geometry,result,h):
-                discard_dimension(space,radial)
-                mark,side,jog=outer_arc_label(arcs[0],center,r,definition.get("angle"),ext,h,geometry)
-                d=space.add_radius_dim(center,radius=r,location=mark,dimstyle="Standard",
-                                       override={**dimension_style(h),"dimtmove":1,"dimtoh":1},dxfattribs=attr)
-                radial=finish_dimension(d,h)
-            if jog:
-                # Keep the arrow attached to the actual arc when its ray points
-                # up-left. The jog carries the editable number to the right.
-                block=radial.get_geometry_block()
-                text=block.query("MTEXT").first
-                actual=Vec2(text.dxf.insert)
-                target=Vec2(ext.extmax.x+6*h,min(ext.extmax.y,max(ext.extmin.y,actual.y)))
-                text.translate(target.x-actual.x,target.y-actual.y,0)
-                block.add_line(mark,target-(2.2*h,0),dxfattribs=attr)
-                radial.dxf.text_midpoint=target
-            result.append(radial)
-            placements.append(side)
+            result.append(local_radius_dimension(space, arcs[0], definition.get("angle"),
+                         hole if definition.get("placement") != "outside" else None, geometry, result, h))
+            placements.append("near_arc")
             continue
         if dtype == "diameter":
             center = Vec2(definition["center"])
@@ -461,7 +454,11 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings):
             chains[chain]=row
         local=definition.get("view_bounds")
         dim_bounds=BoundingBox(local) if local else ext
-        result.append(linear(space,definition["p1"],definition["p2"],dtype,side,row,dim_bounds,h,geometry))
+        edge=None
+        if definition.get("view_gap") is not None:
+            spacing=min(3.8*h*row,.68*definition["view_gap"])
+            edge=dim_bounds.extmin.y-spacing if dtype=="x" else dim_bounds.extmax.x+spacing
+        result.append(linear(space,definition["p1"],definition["p2"],dtype,side,row,dim_bounds,h,geometry,edge))
         placements.append(side)
     if flat:
         x0,y0,x1,y1=ext.extmin.x,ext.extmin.y,ext.extmax.x,ext.extmax.y
@@ -515,7 +512,16 @@ def projection_dimensions(part, geometry, names):
                 # Keep unrelated projections out of both witnesses and placement.
                 rim=(y+h if side=="top" else y) if axis==0 else (x+w if side=="right" else x)
                 p1,p2=((lo,rim),(hi,rim)) if axis==0 else ((rim,lo),(rim,hi))
-            result.append({"type":"xy"[axis],"p1":list(p1),"p2":list(p2),"side":side,"row":1,
+            # Keep the dimension on this view's own side of the corridor.
+            gaps=[]
+            for other in part.get("views",[]):
+                ox,oy=other["origin_mm"]
+                ow,oh=other["size_mm"]
+                if axis==0 and min(x+w,ox+ow)>max(x,ox) and oy+oh<y:
+                    gaps.append(y-(oy+oh))
+                if axis==1 and min(y+h,oy+oh)>max(y,oy) and ox>x+w:
+                    gaps.append(ox-(x+w))
+            result.append({"type":"xy"[axis],"p1":list(p1),"p2":list(p2),"side":side,"row":1,"view_gap":min(gaps,default=None),
                            "view_bounds":[[x,y,0],[x+w,y+h,0]],"feature":f"view_{name}_{term}"})
     return result
 
@@ -610,6 +616,8 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
     doc.units = 4
     doc.header["$MEASUREMENT"]=1
     doc.styles.new("SHEET_TEXT", dxfattribs={"font":"simsun.ttc"})
+    dim_font = doc.styles.new("SHEET_DIM_TEXT", dxfattribs={"font":"simsun.ttc", "width":.667})
+    dim_font.set_extended_font_data("宋体")
     doc.linetypes.new("SHEET_DASH",dxfattribs={"description":"Dashed","pattern":[4,2.8,-1.2]})
     for name, aci in [("FRAME",7),("DIM",1),("INFO",7)]:
         doc.layers.new(name,dxfattribs={"color":aci})
@@ -638,9 +646,14 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             layer(doc,name,role)
         strokes,curves,checks = prepare_paths(groups)
         for role,a,b in strokes:
-            drawn.append(space.add_line(a,b,dxfattribs={"layer":names[role]}))
+            style = doc.layers.get(names[role]).dxf
+            drawn.append(space.add_line(a,b,dxfattribs={"layer":names[role],"color":style.color,
+                                                         "linetype":style.linetype}))
         for role,e in curves:
-            drawn.append(clone(space,e,names[role]))
+            edge = clone(space,e,names[role])
+            style = doc.layers.get(names[role]).dxf
+            edge.dxf.color, edge.dxf.linetype = style.color, style.linetype
+            drawn.append(edge)
         for role,entities in groups.items():
             if role in ("CUT","FOLD"):
                 continue
@@ -661,37 +674,49 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
                 features=opening_dimensions(openings,folds)+derived(drawn,names.get("CUT"),names.get("FOLD"),ext)
         else:
             features = projection_dimensions(part,drawn,names)
-        dims, sources, placements = add_dimensions(space,spec.get("dimensions",[]),drawn,ext,h,flat,features,openings)
-        warnings = as_lines(part.get("warnings"))
+        part_warnings = as_lines(part.get("warnings"))
         if checks["cut_nodes_with_degree_other_than_two"]:
-            warnings.append("刀线存在开口或分叉节点，需复核轮廓。")
-        collisions=label_overlap(dims)
-        if collisions:
-            warnings.append("存在尺寸文字重叠，需调整标注层级。")
-        line_conflicts=dimension_line_collisions(dims,drawn,h)
-        if line_conflicts:
-            warnings.append("有尺寸文字与图线相交，需复核标注位置。")
+            part_warnings.append("刀线存在开口或分叉节点，需复核轮廓。")
         if method in ("sleeve","cap") and not (part.get("template_confirmed") and part.get("compensation_recorded")):
-            warnings.append("名义展开，折压补偿及接头工艺待核。")
-        marks,mark_report=add_flute_mark(space,part,spec,names,drawn,dims,h)
-        drawn.extend(marks)
-        drawn+=dims
+            part_warnings.append("名义展开，折压补偿及接头工艺待核。")
+        view_labels=[]
         for view in part.get("views",[]):
             if "origin_mm" in view and "size_mm" in view and not groups.get("NOTES"):
                 vx,vy=view["origin_mm"]; vw,vh=view["size_mm"]
                 labelname=view.get("view") or view.get("name","")
                 labelname={"FRONT":"主视","TOP":"俯视","RIGHT":"右视","SECTION":"剖视"}.get(labelname.upper(),labelname)
                 if labelname:
-                    drawn.append(plain_text(space,labelname,(vx+vw/2,vy+vh+h*.33),h*.65,"INFO",TextEntityAlignment.CENTER))
-        body=bbox.extents(drawn)
-        words=wrapped(sheet_notes(part,spec,method,ext,warnings),25)
-        nh=h*.82
-        for i,s in enumerate(words):
-            drawn.append(plain_text(space,s,(body.extmax.x+3*h,body.extmax.y-nh*(1.2+1.9*i)),nh,"INFO"))
-        body=bbox.extents(drawn)
-        # Preserve a landscape paper ratio at a uniform drawing scale; enlarge for its actual content.
+                    view_labels.append(plain_text(space,labelname,(vx+vw/2,vy+vh+h*.33),h*.65,"INFO",TextEntityAlignment.CENTER))
+        # Use the finished frame as the paper scale. A large flat and a small
+        # perforated insert can otherwise print with very different numeral sizes.
         ratio = 297./210.
-        height=max(body.size.x/(ratio-.096)+6*h, body.size.y/.74+7*h,30*h)
+        paper_text=4.5
+        dim_h=1.55*h
+        for attempt in range(8):
+            dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),drawn,ext,dim_h,flat,features,openings)
+            collisions=label_overlap(dims)
+            line_conflicts=dimension_line_collisions(dims,drawn,dim_h)
+            warnings=list(part_warnings)
+            if collisions:
+                warnings.append("存在尺寸文字重叠，需调整标注层级。")
+            if line_conflicts:
+                warnings.append("有尺寸文字与图线相交，需复核标注位置。")
+            body=bbox.extents(drawn+view_labels+dims)
+            words=wrapped(sheet_notes(part,spec,method,ext,warnings),25)
+            nh=h*.82
+            notes=[plain_text(space,s,(body.extmax.x+3*h,body.extmax.y-nh*(1.2+1.9*i)),nh,"INFO")
+                   for i,s in enumerate(words)]
+            body.extend(bbox.extents(notes))
+            height=max(body.size.x/(ratio-.096)+6*h, body.size.y/.74+7*h,30*h)
+            if abs(dim_h*210./height-paper_text)<.025 or attempt==7:
+                break
+            for d in dims:
+                discard_dimension(space,d)
+            for e in notes:
+                space.delete_entity(e)
+            dim_h=paper_text*height/210.
+        marks,mark_report=add_flute_mark(space,part,spec,names,drawn,dims,h)
+        drawn+=view_labels+notes+dims+marks
         width=ratio*height
         dx=x+.048*height+2*h-body.extmin.x
         dy=.2*height+2*h-body.extmin.y
@@ -703,6 +728,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             "frame_mm":[x,0,x+width,height],"title_mm":title,"translation_mm":[dx,dy],
             "dimension_values_mm":[d.get_measurement() for d in dims],"node_check":checks,
             "dimension_sources":sources,"dimension_placements":placements,"flute_mark":mark_report,
+            "dimension_text_height_mm":dim_h,"dimension_paper_height_mm":dim_h*210./height,
             "dimension_text_collisions":collisions,"dimension_line_collisions":line_conflicts,"warnings":warnings})
         x+=width+max(height*.06,10)
     if not sheets:

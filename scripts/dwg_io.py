@@ -5,8 +5,45 @@ import os
 import shutil
 import subprocess
 import tempfile
+import re
 
 import ezdxf
+
+
+def check_process_styles(doc):
+    """Check both the process layer and every entity on it in the saved drawing."""
+    counts = {"CUT": 0, "FOLD": 0}
+    layers = {}
+    for layer in doc.layers:
+        name = layer.dxf.name
+        match = re.fullmatch(r"P[1-9][0-9]*_(CUT|FOLD)", name, re.IGNORECASE)
+        if not match:
+            continue
+        role = match[1].upper()
+        aci = 7 if role == "CUT" else 1
+        line_type = layer.dxf.linetype.upper()
+        if (layer.dxf.color != aci or layer.dxf.hasattr("true_color") or
+                layer.is_frozen() or layer.is_off() or not layer.dxf.plot):
+            raise ValueError(f"{name} 图层的颜色或可见性错误。")
+        if role == "CUT" and line_type != "CONTINUOUS":
+            raise ValueError(f"{name} 刀线须使用白色连续线。")
+        pattern = tuple(round(t.value,6) for t in doc.linetypes.get(line_type).pattern_tags.tags if t.code == 49)
+        if role == "FOLD" and pattern != (2.8,-1.2):
+            raise ValueError(f"{name} 压痕线必须具有真实的红色虚线线型定义。")
+        layers[name.upper()] = (role, aci, line_type)
+    if not layers or abs(doc.header.get("$LTSCALE",1)-1) > 1e-8:
+        raise ValueError("工程图没有有效的加工图层或毫米线型比例。")
+    for entity in doc.modelspace():
+        name = entity.dxf.layer.upper()
+        if name not in layers:
+            continue
+        role, aci, line_type = layers[name]
+        if (entity.dxf.color not in (aci,256) or entity.dxf.hasattr("true_color") or
+                entity.dxf.linetype.upper() not in ("BYLAYER",line_type) or
+                abs(entity.dxf.ltscale-1)>1e-8 or entity.dxf.invisible):
+            raise ValueError(f"{name} 实体 {entity.dxf.handle} 覆盖了工艺颜色、线型、比例或可见性。")
+        counts[role] += 1
+    return counts
 
 
 def _run(args, working):
@@ -70,17 +107,27 @@ def displayed_dimension(doc, dimension):
                     raise ValueError(f"尺寸块内 {kind} 的实际笔色 ACI {color} 不正确。")
                 content = ""
                 position = ()
+                lettering = ()
                 if is_text:
                     content = item.plain_text()
                     anchor = item.get_placement()[1] if kind == "TEXT" else item.dxf.insert
                     position = tuple(round(float(v), 5) for v in anchor)
-                leaves.append((kind, color, content, position))
+                    font = doc.styles.get(item.dxf.style)
+                    height = item.dxf.height if kind == "TEXT" else item.dxf.char_height
+                    family, italic, bold = font.get_extended_font_data()
+                    font_file = Path(font.dxf.font).name.casefold()
+                    # AutoCAD serializes the SimSun face of simsun.ttc as SimSun.ttf.
+                    if family in ("宋体", "SimSun") and font_file in ("simsun.ttc", "simsun.ttf"):
+                        font_file = "simsun"
+                    lettering = (font.dxf.name.upper(), round(height,5), round(font.dxf.width,5),
+                                 family, italic, bold, font_file)
+                leaves.append((kind, color, content, position, lettering))
 
     block = dimension.get_geometry_block()
     if block is None:
         raise ValueError("尺寸缺少可显示的图块。")
     walk(block, dimension.dxf.layer, dimension.dxf.color, set())
-    if not any(kind in ("TEXT", "MTEXT") and label for kind, _, label, _ in leaves):
+    if not any(kind in ("TEXT", "MTEXT") and label for kind, _, label, _, _ in leaves):
         raise ValueError("尺寸图块内没有可见的数值。")
     return tuple(sorted(leaves))
 
@@ -89,6 +136,7 @@ def _signature(path):
     doc = ezdxf.readfile(path)
     if doc.units != 4 or doc.audit().errors:
         raise ValueError("回读需要毫米单位和有效的 DXF 结构。")
+    check_process_styles(doc)
     def vec(point):
         return tuple(round(float(v), 5) for v in point)
     data = Counter()

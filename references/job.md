@@ -31,6 +31,12 @@ python scripts/model_geometry.py scene.step job.json work/parts.dxf --report wor
 
 排版后坐标已平移，回到源零件时减去报告中的 `translation_mm`。
 
+半径尺寸的箭头取真实圆弧上的点，文字在弧旁短引出。尺寸文字按图框的最终大小计算，报告的 `dimension_text_height_mm` 是模型空间字高，`dimension_paper_height_mm` 是按 A4 横向图框换算的纸面字高。
+
+## 导出打样路径
+
+在同一条 `build` 命令末尾加上 `--machine-paths <新目录>`。每种可展开件生成一个本地原点的毫米 DXF，`manifest.json` 将文件映射到作业单件号、每套数量、展开尺寸及图元数。围框与盖片的模板及补偿需有确认依据。成型视图与剖面在 `skipped` 中列出。打开单件 DXF 核对外形尺寸，再在打样机软件中确认 `CUT` 层选切刀、`FOLD` 层选压轮，检查孔槽和折位预览。
+
 手挽孔有工艺指定的定位基准时，可在 `dimensions` 中指定板内水平或垂直尺寸。一个取点在孔的实际边缘，另一个取点在对齐的指定板边或折线上。这样能按工程图的基准标定位净距。例如，孔到右板边的水平净距用 `type: "x"`、`placement: "inside"`，两个取点使用相同的 y 坐标。异形手孔的总高由孔边最高点与最低点量取。
 
 ## 瓦楞纸板的方向
