@@ -31,4 +31,4 @@ python scripts/model_geometry.py scene.step job.json work/parts.dxf --report wor
 
 排版后坐标已平移，回到源零件时减去报告中的 `translation_mm`。
 
-默认题签只绘制格线；若下载者希望先写好通用字段名称，可在作业单顶层显式设置 `"title_labels": true`。两种模式均由下载者填写具体值。工程备注在图形旁单列。
+默认题签保留格线和固定栏名，填写值由下载者自行补全。历史作业若显式设了 `"title_labels": false`，改为 `true` 或删除该项即可恢复栏名。公共题签不带企业 Logo。图形旁的品名、材料、数量和工艺备注照常生成。

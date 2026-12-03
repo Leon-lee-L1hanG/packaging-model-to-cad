@@ -81,35 +81,41 @@ def clone(space, entity, name):
 
 
 def draw_frame(space, x, w, h, labels):
-    """A-series landscape double border and an empty lower-right five-row title table."""
-    color = {"layer":"FRAME","color":7}
-    def line(a,b):
-        space.add_line(a,b,dxfattribs=color)
-    margin = h*.048
-    left, right = x+margin, x+w-margin
-    low, high = margin, h-margin
-    for lx,ly,rx,ry in [(x,0,x+w,h),(left,low,right,high)]:
-        for a,b in [((lx,ly),(rx,ly)),((rx,ly),(rx,ry)),((rx,ry),(lx,ry)),((lx,ry),(lx,ly))]:
-            line(a,b)
-    tw, th = .475*w, .142*h
-    x0, y0 = right-tw, low
-    def pt(u,v):
-        return (x0+u*tw, y0+v*th)
-    # The bottom and right are shared inner-border lines, not duplicate strokes.
-    line(pt(0,0),pt(0,1)); line(pt(0,1),pt(1,1))
-    for v in (.2,.4,.6):
-        line(pt(0,v),pt(1,v))
-    line(pt(0,.8),pt(.65,.8))
-    for u,lo,hi in [( .16,0,1),(.65,0,1),(.78,0,.6),(.40,0,.4),(.51,0,.4)]:
-        line(pt(u,lo),pt(u,hi))
-    # An empty grid is directly editable even without the optional field labels.
-    fields = [(0,.8,"图名"),(0,.6,"图号"),(0,.4,"材料"),(.65,.4,"版本"),
-              (0,.2,"设计"),(.40,.2,"复核"),(.65,.2,"日期"),
-              (0,0,"比例"),(.40,0,"单位"),(.65,0,"页次")]
+    """Redraw the landscape paper grid and fixed captions; all value cells stay empty."""
+    def point(u, v):
+        return (x + u*w/297., v*h/210.)
+
+    def segment(x1, y1, x2, y2):
+        space.add_line(point(x1,y1),point(x2,y2),dxfattribs={"layer":"FRAME","color":7})
+
+    for lx,ly,rx,ry in [(0,0,297,210),(10,10,287,200)]:
+        segment(lx,ly,rx,ly)
+        segment(rx,ly,rx,ry)
+        segment(rx,ry,lx,ry)
+        segment(lx,ry,lx,ly)
+    # The lower and right edges of the title grid coincide with the inner border.
+    for v,start,end in [(40,147,287),(34,147,236),(34,269.5,287),
+                        (28,147,287),(22,147,287),(16,147,287)]:
+        segment(start,v,end,v)
+    for u,bottom,top in [(147,10,40),(162,10,40),(175,10,28),(192,10,40),
+                         (202.5,10,28),(207,28,40),(236,10,40),(250.9015,10,28),
+                         (269.5,10,40),(277.5,22,40)]:
+        segment(u,bottom,u,top)
     if labels:
-        for u,v,field in fields:
-            plain_text(space,field,pt(u+.012,v+.067),th*.073,"FRAME")
-    return [x0,y0,right,y0+th]
+        fields=[("客户名称",154.3539,37),("产品型号",154.3539,31),
+                ("图纸名称",199.0903,37.0939),("图纸编码",199.0903,31.0939),
+                ("制图签名",154.3975,25.0523),("审核签名",154.4324,19.1569),
+                ("业务签名",154.217,13.0785),("变更",197.3367,25.1505),
+                ("变更",197.3367,19.1505),("变更",197.3367,13.1505),
+                ("单位",273.3763,36.8456),("比例",273.3763,30.8456),
+                ("版本",273.3763,24.8456),("共     页",271.5375,19.0899),
+                ("第     页",271.5114,13.1422)]
+        for value,u,v in fields:
+            align = TextEntityAlignment.MIDDLE_LEFT if value.endswith("页") else TextEntityAlignment.MIDDLE_CENTER
+            entity=plain_text(space,value,point(u,v),3*h/210.,"FRAME",align)
+            entity.dxf.color=3
+            entity.dxf.width=.667
+    return [*point(147,10),*point(287,40)]
 
 
 def dimension_style(h):
@@ -459,7 +465,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             drawn.append(plain_text(space,s,(body.extmax.x+3*h,body.extmax.y-nh*(1.2+1.9*i)),nh,"INFO"))
         body=bbox.extents(drawn)
         # Preserve a landscape paper ratio at a uniform drawing scale; enlarge for its actual content.
-        ratio = math.sqrt(2.)
+        ratio = 297./210.
         height=max(body.size.x/(ratio-.096)+6*h, body.size.y/.74+7*h,30*h)
         width=ratio*height
         dx=x+.048*height+2*h-body.extmin.x
@@ -467,7 +473,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         transform=Matrix44.translate(dx,dy,0)
         for e in drawn:
             e.transform(transform)
-        title=draw_frame(space,x,width,height,bool(job.get("title_labels",False)))
+        title=draw_frame(space,x,width,height,bool(job.get("title_labels",True)))
         sheets.append({"id":key,"method":method,"source_solids":part.get("source_solids",[]),
             "frame_mm":[x,0,x+width,height],"title_mm":title,"translation_mm":[dx,dy],
             "dimension_values_mm":[d.get_measurement() for d in dims],"node_check":checks,

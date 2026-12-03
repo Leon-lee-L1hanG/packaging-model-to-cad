@@ -86,7 +86,7 @@ def build(args):
     for path in (target, report):
         require_new(path)
     job = json.loads(args.job.read_text(encoding="utf-8-sig"))
-    if not isinstance(job, dict) or type(job.get("title_labels", False)) is not bool:
+    if not isinstance(job, dict) or type(job.get("title_labels", True)) is not bool:
         raise ValueError("作业单应为 JSON 对象；可选 title_labels 只接受 true 或 false。")
     if not job.get("step_sha256"):
         raise ValueError("请将 inspect 返回的 step_sha256 加入作业单，绑定本次选件的模型版本。")
