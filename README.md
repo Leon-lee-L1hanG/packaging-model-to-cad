@@ -23,7 +23,7 @@ python -m pip install -r requirements.txt
 python scripts/draw.py build examples/fixture.step examples/job.json output/example.dxf --machine-paths output/paths
 ```
 
-这条命令同时生成五框工程图和四个可展开件的机用 DXF。工程图上的半径在弧旁标注，尺寸用宋体。给打样机导入 `output/paths` 里的单件 DXF，并对照同目录的 `manifest.json` 核对数量和毫米单位。切刀对应白色实线层 `CUT`，压轮对应红色虚线层 `FOLD`。成型剖视、图框、尺寸及楞向留在工程图中。
+这条命令同时生成五框工程图和四个可展开件的机用 DXF。工程图上的半径在弧旁标注，尺寸用宋体。给打样机导入 `output/paths` 里的单件 DXF，并对照同目录的 `manifest.json` 核对数量和毫米单位。切刀对应白色实线层 `CUT`（ACI 7），压轮对应红色实线层 `FOLD`（ACI 1），两者均使用 CONTINUOUS 线型。成型剖视、图框、尺寸及楞向留在工程图中。
 
 可以这样告诉 Agent
 

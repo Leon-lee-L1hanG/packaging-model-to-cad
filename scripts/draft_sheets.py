@@ -99,7 +99,7 @@ def layer(doc, name, role):
     if name in doc.layers:
         return
     doc.layers.new(name, dxfattribs={"color":{"HIDDEN":8,"FOLD":1}.get(role,7),
-                   "linetype":{"FOLD":"CREASE_DASH","HIDDEN":"SHEET_DASH"}.get(role,"CONTINUOUS")})
+                   "linetype":"SHEET_DASH" if role=="HIDDEN" else "CONTINUOUS"})
 
 
 def clone(space, entity, name):
@@ -692,7 +692,6 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
     dim_font = doc.styles.new("SHEET_DIM_TEXT", dxfattribs={"font":"simsun.ttc", "width":.667})
     dim_font.set_extended_font_data("宋体")
     doc.linetypes.new("SHEET_DASH",dxfattribs={"description":"Dashed","pattern":[4,2.8,-1.2]})
-    doc.linetypes.new("CREASE_DASH",dxfattribs={"description":"Crease centerline","pattern":[4,2.8,-1.2]})
     for name, aci in [("FRAME",7),("TITLE_VALUES",7),("DIM",1),("INFO",7)]:
         doc.layers.new(name,dxfattribs={"color":aci})
     specs = {str(p["id"]):p for p in job.get("parts",[])}

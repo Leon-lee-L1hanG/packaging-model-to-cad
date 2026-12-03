@@ -26,11 +26,8 @@ def check_process_styles(doc):
         if (layer.dxf.color != aci or layer.dxf.hasattr("true_color") or
                 layer.is_frozen() or layer.is_off() or not layer.dxf.plot):
             raise ValueError(f"{name} 图层的颜色或可见性错误。")
-        if role == "CUT" and line_type != "CONTINUOUS":
-            raise ValueError(f"{name} 刀线须使用白色连续线。")
-        pattern = tuple(round(t.value,6) for t in doc.linetypes.get(line_type).pattern_tags.tags if t.code == 49)
-        if role == "FOLD" and pattern != (2.8,-1.2):
-            raise ValueError(f"{name} 压痕线必须具有真实的红色虚线线型定义。")
+        if line_type != "CONTINUOUS" or any(t.code == 49 for t in doc.linetypes.get(line_type).pattern_tags.tags):
+            raise ValueError(f"{name} 加工图层须使用 CONTINUOUS 实线。")
         layers[name.upper()] = (role, aci, line_type)
     if not layers or abs(doc.header.get("$LTSCALE",1)-1) > 1e-8:
         raise ValueError("工程图没有有效的加工图层或毫米线型比例。")

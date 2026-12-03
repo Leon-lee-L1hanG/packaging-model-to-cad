@@ -454,7 +454,7 @@ def prepare_geometry(step_path, job, out_dxf):
         raise ValueError("先按 inventory 结果选取明确的包装件。")
     drawing=DxfDocument()
     drawing.document.units=4
-    drawing.document.linetypes.new("FOLD_DASH",dxfattribs={"description":"Crease","pattern":[6,4,-2]})
+    drawing.document.linetypes.new("VIEW_HIDDEN",dxfattribs={"description":"Hidden edge","pattern":[6,4,-2]})
     parts,used,ids=[],set(),set()
     overview_solids=set()
     for n,spec in enumerate(specs,1):
@@ -479,7 +479,7 @@ def prepare_geometry(step_path, job, out_dxf):
         prefix=f"P{n}"
         layers={role:f"{prefix}_{role}" for role in ("CUT","FOLD","VIEW","HIDDEN","SECTION","NOTES")}
         for role,layer in layers.items():
-            style="FOLD_DASH" if role in ("FOLD","HIDDEN") else "CONTINUOUS"
+            style="VIEW_HIDDEN" if role=="HIDDEN" else "CONTINUOUS"
             drawing.add_layer(layer,color={"HIDDEN":8,"FOLD":1}.get(role,7),linetype=style)
         try:
             info=draw_part(drawing,spec,[solids[i-1] for i in indices],layers)

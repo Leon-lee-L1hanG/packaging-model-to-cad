@@ -24,13 +24,13 @@ from OCP.gp import gp_Ax2d, gp_Dir2d, gp_Pln, gp_Pnt2d
 
 
 TOL = 1e-6  # mm, endpoint topology and coplanarity
-PROCESSES = {"CUT": (7, "CONTINUOUS"), "FOLD": (1, "CREASE_DASH")}
+PROCESSES = {"CUT": (7, "CONTINUOUS"), "FOLD": (1, "CONTINUOUS")}
 
 
 def _audit_style(doc, entity, role):
     d = entity.dxf
     layer = doc.layers.get(d.layer)
-    aci, _ = PROCESSES[role]
+    aci, required_type = PROCESSES[role]
     index = d.color
     if (layer.is_off() or layer.is_frozen() or d.invisible or
             layer.dxf.color != aci or index not in (aci, 256) or
@@ -39,16 +39,10 @@ def _audit_style(doc, entity, role):
         raise ValueError(f"{d.layer} 含隐藏实体、非预期 ACI 或真彩色覆盖。")
     lt = d.linetype.upper()
     line_type = layer.dxf.linetype.upper() if lt == "BYLAYER" else lt
-    if line_type != layer.dxf.linetype.upper() or line_type in ("BYLAYER", "BYBLOCK"):
-        raise ValueError(f"{d.layer} 图层与实体有效线型不一致。")
-    pattern = doc.linetypes.get(line_type).pattern_tags
-    elements = [tag.value for tag in pattern.tags if tag.code == 49]
-    if role == "CUT":
-        if line_type != "CONTINUOUS" or elements:
-            raise ValueError(f"{d.layer} 切割线必须为连续实线。")
-    elif (pattern.is_complex_type() or len(elements) < 2 or len(elements) % 2 or
-          any(v <= 0 for v in elements[::2]) or any(v >= 0 for v in elements[1::2]) or not pattern.compile()):
-        raise ValueError(f"{d.layer} 压痕线需要含正划段与负间隔的实际虚线图案。")
+    if line_type != required_type or layer.dxf.linetype.upper() != required_type:
+        raise ValueError(f"{d.layer} 的图层和实体须使用 {required_type} 实线。")
+    if any(tag.code == 49 for tag in doc.linetypes.get(line_type).pattern_tags.tags):
+        raise ValueError(f"{d.layer} 的连续实线不能包含划段间隔。")
     if not math.isclose(d.ltscale, 1.) or abs(d.get("thickness",0) if d.is_supported("thickness") else 0) > TOL:
         raise ValueError(f"{d.layer} 含异常线型比例或厚度。")
 
@@ -273,7 +267,6 @@ def _verify_model_paths(entities, part, model_groups):
 def _export_part(source, model_groups, part, sheet, destination):
     drawing = ezdxf.new("R2013",units=4)
     drawing.header["$MEASUREMENT"] = 1
-    drawing.linetypes.new("CREASE_DASH",dxfattribs={"description":"Crease centerline","pattern":[4,2.8,-1.2]})
     local = drawing.modelspace()
     dx,dy = sheet["translation_mm"]
     entities=[]
