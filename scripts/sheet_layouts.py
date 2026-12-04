@@ -99,7 +99,15 @@ def add_sheet_layouts(doc, sheets, *, previous_layouts=()):
                                      Matrix44.translate(px,py,0))
         for label in labels:
             if x0<=label.dxf.insert.x<=x1 and y0<=label.dxf.insert.y<=y1:
-                _mapped_copy(paper,label,body_matrix)
+                printed = _mapped_copy(paper,label,body_matrix)
+                if (sheet.get("part_category") in ("pallet","epe")
+                        and (printed.plain_text() in ("主视","俯视","右视","轴测总视图")
+                             or printed.plain_text().startswith("剖视"))):
+                    # The source label is centered above its view. Keep its
+                    # drawing clearance even when another view limits the zoom.
+                    old_height = printed.dxf.height
+                    printed.dxf.height = 2.5
+                    printed.translate(0, max(0., .9*(2.5-old_height)), 0)
         sheet["paper_layout"] = {"name":name, "size_mm":[297.,210.], "viewport":view.dxf.handle,
                                  "paper_per_model_mm":zoom, "dimension_text_height_mm":dim_height*zoom,
                                  "note_text_height_mm":note.dxf.char_height}

@@ -776,6 +776,8 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         if method in ("sleeve","cap") and not (part.get("template_confirmed") and part.get("compensation_recorded")):
             part_warnings.append("名义展开，折压补偿及接头工艺待核。")
         view_labels=[]
+        view_tops=[]
+        category=part_category({**part, **spec})
         for view in part.get("views",[]):
             if "origin_mm" in view and "size_mm" in view and not groups.get("NOTES"):
                 vx,vy=view["origin_mm"]; vw,vh=view["size_mm"]
@@ -787,6 +789,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
                     labelname=f"剖视（距{datum} {fmt(view['offset_from_min_mm'])} mm）"
                 if labelname:
                     view_labels.append(plain_text(space,labelname,(vx+vw/2,vy+vh+h*.33),h*.65,"INFO",TextEntityAlignment.CENTER))
+                    view_tops.append(vy+vh)
         # Use the finished frame as the paper scale. A large flat and a small
         # perforated insert can otherwise print with very different numeral sizes.
         paper_text=4.5
@@ -795,6 +798,11 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         height_cap=math.inf
         dimension_geometry=[e for e in drawn if e.dxf.layer!=names.get("ISO")]
         for attempt in range(12):
+            if category in ("pallet","epe"):
+                for label, top in zip(view_labels,view_tops):
+                    label.dxf.height = dim_h*2.5/paper_text
+                    anchor = label.dxf.align_point
+                    label.set_placement((anchor.x,top+.9*label.dxf.height),align=TextEntityAlignment.CENTER)
             dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),dimension_geometry,ext,dim_h,flat,features,openings,part.get("views",[]))
             collisions=label_overlap(dims)
             line_conflicts=dimension_line_collisions(dims,drawn,dim_h)
@@ -832,7 +840,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             "line_spacing_style":2,"line_spacing_factor":1.0})
         title=draw_frame(space,x,width,height,bool(job.get("title_labels",True)),title_values,
                          len(sheets)+1,len(report["parts"]))
-        sheets.append({"id":key,"method":method,"part_category":part_category({**part, **spec}),
+        sheets.append({"id":key,"method":method,"part_category":category,
             "source_solids":part.get("source_solids",[]),
             "frame_mm":[x,0,x+width,height],"title_mm":title,"translation_mm":[dx,dy],
             "dimension_values_mm":[d.get_measurement() for d in dims],"node_check":checks,

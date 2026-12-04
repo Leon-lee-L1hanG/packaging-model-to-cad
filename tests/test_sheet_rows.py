@@ -84,6 +84,17 @@ class RowLayouts(unittest.TestCase):
         self.assertEqual(part_category({"name":"EPE325短条"}),"epe")
         self.assertEqual(part_category({"name":"零件7","part_category":"pallet"}),"pallet")
 
+    def test_paper_view_names(self):
+        doc, sheets = old_drawing()
+        for e in doc.modelspace().query('TEXT[layer=="INFO"]'):
+            e.dxf.text = "主视"
+            e.dxf.height = .8
+        for s in reframe_sheets(doc, sheets):
+            layout = doc.layouts.get(s["paper_layout"]["name"])
+            text, = layout.query('TEXT[layer=="INFO"]')
+            height = 2.5 if s["part_category"]!="carton" else .8*s["paper_layout"]["paper_per_model_mm"]
+            self.assertAlmostEqual(text.dxf.height, height)
+
 
 if __name__ == "__main__":
     unittest.main()
