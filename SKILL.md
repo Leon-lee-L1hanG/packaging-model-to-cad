@@ -1,13 +1,13 @@
 ---
 name: packaging-model-to-cad
-description: 从对话中的包装模型生成 CAD 打样图。豆包工作接收 STEP/STP 并回传 DXF。通用环境支持 STEP 和 CAXA 3D 原生 ICS，可生成带页码、刀压线和尺寸的 DWG 或 DXF。
+description: 从 CAXA 3D 原生 ICS 或 STEP 包装模型生成 CAD 打样图。授权的 Windows 可直接接收 ICS、交付 DWG；豆包云电脑接收 STEP/STP、交付 DXF。图纸包含分件、尺寸和页码。
 ---
 
 # 包装模型出 CAD 打样图
 
 ## 在工作对话中接收模型、交回 CAD
 
-在豆包工作任务中，先看当前模型的附件后缀。只有 ICS 时，提示用户用原建模软件导出 STEP；CAXA 模型可从 CAXA 3D 另存或导出。当收到对应的 STEP/STP 时，按[豆包 STEP 出图流程](references/doubao.md)准备作业单并交回 DXF。下面的操作适用于通用环境。
+在豆包工作任务中，授权的 Windows 本地电脑可直接接收 CAXA 原生 ICS，自动准备中间模型并写出 DWG。云电脑继续接收 STEP/STP 并返回 DXF。执行环境和入口见[豆包操作说明](references/doubao.md)。下面的操作适用于通用环境。
 
 用户上传模型后，使用会话提供的文件工具取得本次附件的原始文件。如果宿主给的是文件句柄，先通过宿主将它保存到当前任务可读的位置，保留原文件名及后缀。给每份附件使用独立的工作目录。用户只提供了预览或宿主未交付原文件时，说明具体缺项。
 

@@ -53,6 +53,8 @@ def step_input(path):
         raise ValueError(f"找不到模型文件：{path}")
     suffix = path.suffix.lower()
     if suffix == ".ics":
+        if os.name == "nt":
+            raise ValueError("收到 .ics 附件。在已授权且可运行 CAXA 3D 的 Windows 本机，请用 draw.py prepare-attachment 读取原件，再用 build 生成 DWG。使用 STEP 流程时，请在 CAXA 3D 中打开并导出 STEP，再上传生成的 .step 或 .stp 文件。")
         raise ValueError("收到 .ics 附件，此入口需要 STEP/STP。若是 CAXA 3D 包装模型，请在 CAXA 3D 中打开并导出 STEP，将生成的 .step 或 .stp 文件上传到当前对话。")
     if suffix not in (".stp", ".step"):
         raise ValueError("请选择 .step 或 .stp 模型文件。")
