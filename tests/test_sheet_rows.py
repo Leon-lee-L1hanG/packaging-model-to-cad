@@ -48,9 +48,8 @@ class RowLayouts(unittest.TestCase):
         pages = reframe_sheets(doc, legacy)
         self.assertEqual([(s["id"],s["row"],s["column"]) for s in pages],
                          [("cap",1,1),("pallet",1,2),("end",2,1),("corner",2,2)])
-        for upper,lower in zip(pages[:2],pages[2:]):
-            self.assertEqual(upper["frame_mm"][0::2],lower["frame_mm"][0::2])
-            self.assertLess(lower["frame_mm"][3],upper["frame_mm"][1])
+        self.assertEqual(pages[0]["frame_mm"][0], pages[2]["frame_mm"][0])
+        self.assertLess(max(s["frame_mm"][3] for s in pages[2:]),min(s["frame_mm"][1] for s in pages[:2]))
         for i,s in enumerate(pages,1):
             layout = doc.layouts.get(s["paper_layout"]["name"])
             self.assertEqual([e.plain_text() for e in layout.query('TEXT[layer=="INFO"]')],[s["id"]])
@@ -83,6 +82,37 @@ class RowLayouts(unittest.TestCase):
         self.assertEqual(part_category({"name":"托盘","material":"木制"}),"pallet")
         self.assertEqual(part_category({"name":"EPE325短条"}),"epe")
         self.assertEqual(part_category({"name":"零件7","part_category":"pallet"}),"pallet")
+
+    def test_frames_fit_each_part_from_legacy_uniform_layout(self):
+        doc, old = old_drawing()
+        model = doc.modelspace()
+        corner, = model.query('LINE[layer=="corner_VIEW"]')
+        x = old[-1]["frame_mm"][0]
+        corner.dxf.start = (x+25,15,0)
+        corner.dxf.end = (x+260,198,0)
+        original = {s["id"]: model.query(f'LINE[layer=="{s["id"]}_VIEW"]')[0].dxf.start.x -
+                    s["translation_mm"][0] for s in old}
+        sheets = reframe_sheets(doc,old,minimum_frame_mm=[3564,2520])
+        areas = {s["id"]:(s["frame_mm"][2]-s["frame_mm"][0]) for s in sheets}
+        self.assertGreater(areas["corner"],areas["end"])
+        self.assertLess(max(areas.values()),3564)
+        for left,right in [(sheets[0],sheets[1]),(sheets[2],sheets[3])]:
+            self.assertLess(left["frame_mm"][2],right["frame_mm"][0])
+        again = reframe_sheets(doc,sheets)
+        for old_page,page in zip(sheets,again,strict=True):
+            for a,b in zip(old_page["frame_mm"],page["frame_mm"],strict=True):
+                self.assertAlmostEqual(a,b,places=4)
+            part, = model.query(f'LINE[layer=="{page["id"]}_VIEW"]')
+            self.assertAlmostEqual(part.dxf.start.x-page["translation_mm"][0],original[page["id"]])
+            paper = doc.layouts.get(page["paper_layout"]["name"])
+            self.assertEqual((paper.dxf.paper_width,paper.dxf.paper_height),(297,210))
+            if page["part_category"]=="pallet":
+                self.assertAlmostEqual(page["title_mm"][2],page["bom_bounds_mm"][2])
+                self.assertAlmostEqual(page["title_mm"][3],page["bom_bounds_mm"][1])
+                view,=paper.query('VIEWPORT[layer=="SHEET_VIEWPORT"]')
+                self.assertIn("PALLET_BOM",view.frozen_layers)
+                self.assertEqual(len(paper.query('*[layer=="PALLET_BOM"]')),len(model.query('*[layer=="PALLET_BOM"]')))
+                self.assertGreater(len(paper.query('*[layer=="PALLET_BOM"]')),0)
 
     def test_paper_view_names(self):
         doc, sheets = old_drawing()

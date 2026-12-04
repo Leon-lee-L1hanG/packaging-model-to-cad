@@ -849,6 +849,8 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
                           "rows":len(rows)},
             "dimension_text_height_mm":dim_h,"dimension_paper_height_mm":dim_h*210./height,
             "dimension_text_collisions":collisions,"dimension_line_collisions":line_conflicts,"warnings":warnings})
+        if "pallet_bom" in part:
+            sheets[-1]["pallet_bom"]=part["pallet_bom"]
         x+=width+max(height*.06,10)
     if not sheets:
         raise ValueError("没有可排版的分件。")

@@ -17,7 +17,33 @@ def _mapped_copy(layout, entity, matrix):
 
 def _fit(rect, width, height):
     x0, y0, x1, y1 = rect
-    return min((x1-x0-2)/width, (y1-y0-2)/height)
+    return min((x1-x0-2)/max(width,1.e-6), (y1-y0-2)/max(height,1.e-6))
+
+
+def content_layout(width, height, nw, nh, table):
+    """Paper-mm rectangles for one part, its note, and the pallet table above the title."""
+    table_box = None
+    table_scale = 1.
+    side_right = 283.-nw-6.
+    low_note_top = 14.+nh
+    above_bottom = max(44.,low_note_top+5.)
+    candidates = []
+    if table is not None:
+        from pallet_bom import bom_size
+        w,h = bom_size(table)
+        table_scale = min(1., 140./w, 156./h)
+        left,top = 287.-w*table_scale, 40.+h*table_scale
+        table_box = (left,40.,287.,top)
+        above_bottom = max(above_bottom,top+5.)
+        if nh+top+5.<=196.:
+            candidates.append(((14.,44.,min(side_right,left-5.),196.), (283.-nw,196.)))
+            candidates.append(((14.,top+5.,side_right,196.), (283.-nw,196.)))
+        candidates.append(((14.,max(44.,low_note_top+5.),left-5.,196.), (14.,low_note_top)))
+    else:
+        candidates.append(((14.,44.,side_right,196.), (283.-nw,196.)))
+    candidates.append(((14.,above_bottom,283.,196.), (14.,low_note_top)))
+    rect, note_anchor = max(candidates,key=lambda candidate:_fit(candidate[0],width,height))
+    return rect,note_anchor,table_box,table_scale
 
 
 def add_sheet_layouts(doc, sheets, *, previous_layouts=()):
@@ -62,22 +88,18 @@ def add_sheet_layouts(doc, sheets, *, previous_layouts=()):
         note.dxf.char_height = sheet["note_block"]["paper_height_mm"]
         paper.add_entity(note)
         text_box = bbox.extents([note])
-        fit = min(1., 129/max(text_box.size.x,1.), 176/max(text_box.size.y,1.))
+        table = sheet.get("pallet_bom")
+        fit = min(1., 129/max(text_box.size.x,1.), (148. if table is not None else 176.)/max(text_box.size.y,1.))
         if fit<1:
             note.transform(Matrix44.scale(fit))
             text_box = bbox.extents([note])
         nw, nh = text_box.size.x, text_box.size.y
         left,bottom,right,top = sheet["figure_bounds_mm"]
         width,height = right-left,top-bottom
-        # A tall item fits beside its note; a wide carton uses the full upper width.
-        # A note below the figure sits to the left of the title block.
-        beside = (14,44,283-nw-6,196)
-        above = (14,max(44,14+nh+5),283,196)
-        rect = max((beside,above), key=lambda r:_fit(r,width,height))
-        if rect==beside:
-            nx,ny = 283-nw,196
-        else:
-            nx,ny = 14,14+nh
+        rect,(nx,ny),table_box,table_scale = content_layout(width,height,nw,nh,table)
+        if table_box is not None:
+            from pallet_bom import draw_bom
+            draw_bom(paper,table,table_box[:2],table_scale)
         note.translate(nx-text_box.extmin.x, ny-text_box.extmax.y, 0)
 
         zoom = _fit(rect,width,height)
@@ -92,7 +114,7 @@ def add_sheet_layouts(doc, sheets, *, previous_layouts=()):
                                                                  "flags":VSF_VIEWPORT_ZOOM_LOCKING})
         # In model space INFO holds both off-figure notes and the small view names.
         # Keep labels in their plotted positions without showing the model note twice.
-        for layer in (*sorted(FRAME_LAYERS),"INFO"):
+        for layer in (*sorted(FRAME_LAYERS),"INFO","PALLET_BOM"):
             if layer in doc.layers:
                 view.freeze(layer)
         body_matrix = Matrix44.chain(Matrix44.translate(-cx,-cy,0), Matrix44.scale(zoom),
@@ -140,7 +162,7 @@ def paper_layout_signature(doc):
                 details=(vec(d.center),vec(d.view_center_point)[:2],vec((d.width,d.height,d.view_height)),
                          vec(d.view_direction_vector),vec(d.view_target_point),round(d.view_twist_angle,5),
                          tuple(sorted(s.upper() for s in e.frozen_layers)))
-            elif kind=="LINE" and d.layer=="FRAME":
+            elif kind=="LINE" and d.layer in ("FRAME","PALLET_BOM"):
                 details=vec(d.start),vec(d.end)
             elif kind=="INSERT" and d.layer=="TITLE_LOGO":
                 details=d.name,vec(d.insert),vec((d.xscale,d.yscale,d.rotation))

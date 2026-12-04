@@ -20,6 +20,7 @@ from OCP.STEPControl import STEPControl_Reader
 from OCP.TColStd import TColStd_SequenceOfAsciiString
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
 from part_categories import part_category
+from pallet_bom import make_pallet_bom
 
 
 class CannotFlatten(ValueError):
@@ -597,6 +598,8 @@ def prepare_geometry(step_path, job, out_dxf):
             drawing.add_layer(layer,color={"HIDDEN":8,"FOLD":1}.get(role,7),linetype=style)
         try:
             info=draw_part(drawing,spec,[solids[i-1] for i in indices],layers)
+            if category=="pallet":
+                info["pallet_bom"]=make_pallet_bom(spec,{i:solids[i-1] for i in indices},discrepancy,specs)
         except ValueError as exc:
             raise ValueError(f"{pid} ({spec.get('name') or pid}): {exc}") from exc
         method=spec["method"]
