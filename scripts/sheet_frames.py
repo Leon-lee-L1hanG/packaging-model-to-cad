@@ -66,7 +66,8 @@ def _measure_sheet(s, entities, category, note):
     note_fit = min(1.,129./max(nw,1.),(148. if table is not None else 176.)/max(nh,1.))
     layout_args = (bounds.size.x,bounds.size.y,nw*note_fit,nh*note_fit,table)
     rect,*_ = content_layout(*layout_args,table_size=table_size)
-    natural = max(s["dimension_text_height_mm"]/4.5, 1./_fit(rect,bounds.size.x,bounds.size.y))
+    natural = max(s["dimension_text_height_mm"]/s.get("dimension_target_paper_mm",4.5),
+                  1./_fit(rect,bounds.size.x,bounds.size.y))
     return dict(frame=frame,figure=figure,bounds=bounds,old_scale=old_scale,table=table,
                 table_size=table_size,note_bounds=note_bounds,note_scale=note_scale,note_fit=note_fit,
                 layout_args=layout_args,natural=natural)

@@ -66,6 +66,19 @@ def step_input(path):
     return path.resolve()
 
 
+def run_caxa_export(source, output, helper, carton=None):
+    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    if not compiler.is_file():
+        raise ValueError("未找到 64 位 .NET Framework 编译器。也可在 CAXA 中另存为 STEP。")
+    subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64", "/codepage:65001",
+                    "/out:" + str(helper), str(Path(__file__).resolve().with_name("ExportScene.cs"))],
+                   check=True, timeout=60)
+    command = [str(helper), str(source.resolve()), str(output)]
+    if carton is not None:
+        command.append(carton)
+    subprocess.run(command, check=True, timeout=300)
+
+
 def _export_ics_inventory(source, target):
     if os.name != "nt" or source.suffix.lower() != ".ics" or not source.is_file():
         raise ValueError("export-ics 需要 Windows、已注册的 CAXA 3D 和现有 .ics 场景。")
@@ -75,9 +88,6 @@ def _export_ics_inventory(source, target):
     if target.suffix.lower() not in (".step", ".stp"):
         raise ValueError("输出扩展名应为 .step 或 .stp。")
     require_new(target)
-    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    if not compiler.is_file():
-        raise ValueError("未找到 64 位 .NET Framework 编译器。也可在 CAXA 中另存为 STEP。")
     from step_inventory import digest, inventory
 
     original = digest(source)
@@ -86,10 +96,7 @@ def _export_ics_inventory(source, target):
         stage = Path(tmp).resolve()
         helper = stage / "ExportScene.exe"
         generated = stage / "scene.stp"
-        subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64", "/codepage:65001",
-                        "/out:" + str(helper), str(Path(__file__).resolve().with_name("ExportScene.cs"))],
-                       check=True, timeout=60)
-        subprocess.run([str(helper), str(source.resolve()), str(generated)], check=True, timeout=300)
+        run_caxa_export(source, generated, helper)
         counts = inventory(generated)
         if digest(source) != original:
             raise ValueError("导出途中 ICS 版本变化，请重新核对。")
@@ -265,6 +272,12 @@ def main():
     attachment = cmds.add_parser("prepare-attachment", help="Read a chat model attachment and return its STEP and measured solids.")
     attachment.add_argument("source", type=Path, help="Readable local path of the received ICS, STEP or STP file.")
     attachment.add_argument("work_dir", type=Path, help="Separate working directory for this attachment.")
+    auto = cmds.add_parser("auto", help="直接按本次 ICS 或 STEP 的装配和几何自动生成包装核对图。")
+    auto.add_argument("source", type=Path)
+    auto.add_argument("output", type=Path)
+    auto.add_argument("--flat", type=Path, help="可选，同一箱体的原生平展 STEP。")
+    auto.add_argument("--acad", help="已安装 AutoCAD Core Console 的路径。")
+    auto.add_argument("--oda", help="已安装 ODA File Converter 的路径。")
     draw = cmds.add_parser("build", help="Build one drawing and an adjacent verification report.")
     draw.add_argument("step", type=Path)
     draw.add_argument("job", type=Path)
@@ -287,7 +300,10 @@ def main():
     profile.add_argument("--clear", dest="removals", metavar="字段", action="append",
                          default=[], help="清空一个已保存的字段；可重复使用。")
     args = parser.parse_args()
-    if args.command == "build":
+    if args.command == "auto":
+        from auto_job import auto_draw
+        result = auto_draw(args)
+    elif args.command == "build":
         result = build(args)
     elif args.command == "verify-delivery":
         result = verify_delivery(args.step, args.job, args.drawing)

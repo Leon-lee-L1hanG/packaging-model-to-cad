@@ -18,10 +18,10 @@ description: 将 CAXA ICS 或 STEP/STP 包装模型做成可编辑的 DWG/DXF �
 ## 用本次附件出图
 
 1. 从宿主取得原始附件，每个方案使用独立的任务目录。运行 `python scripts/runtime.py status`，核对本机识别的输入与输出。已指定 AutoCAD 或 ODA 路径时，把同一 `--acad` 或 `--oda` 参数传给 `status` 和 `build`。有授权的 Windows 可用 CAXA 3D 读取 ICS，用 AutoCAD Core Console 或 ODA 写 DWG。STEP/STP 可直接出 DXF。明确指定格式时，切换格式先征得用户同意。
-2. 实际出图才运行 `python scripts/runtime.py ensure`。后续出图命令使用返回的 `python` 解释器。在首次处理附件时执行 `python scripts/draw.py prepare-attachment "<原始附件>" "<本单工作目录>"`，保留生成的 `scene.step` 和 `inventory.json`。已准备好的同版模型可直接继续。已有 STEP 仅需清点时可用 `draw.py inspect "<STEP>"`。
-3. 由 Agent 根据实体清单、部件名称、几何及本单工艺写作业单，绑定 `step_sha256`。如有 `source_product_name`，用它定位零件，再按形状和装配位置核对。用户要求“先按模型画”时，先交能确定的分件，在工程图或交付说明中逐件指出材质、折压补偿等缺项。只在缺项会改变用户当下要的成果时集中补问。[作业单与装配取证](references/job.md)
-4. 运行 `python scripts/draw.py build "<本单STEP>" "<本单作业单>" "<新成果路径.dwg或.dxf>"`。用户要 DWG 时交付已原生回读的 DWG。用户另要机用文件时加 `--machine-paths "<新目录>"`，回读 `manifest.json` 中的片数、尺寸和跳过件。若机用交付被某件工艺或数量依据阻断，同时要求的工程图可去掉该选项单独生成，并说明具体件号与待核项。
-5. 对照返回的 `report` 检查各页分件、尺寸碰撞、孔槽与折位、每套用量和待核项。尺寸穿线、数字重叠时修正后另出一版。只能交参考稿时说明受影响的页和原因。通过宿主的文件交付功能附回实际 `drawing`。若只差回传，保存该文件与核验所用文件，按上表续传。
+2. 实际出图前运行 `python scripts/runtime.py ensure`，使用返回的解释器执行 `python scripts/draw.py auto "<原始ICS或STEP>" "<成果路径.dwg或.dxf>"`。纯 STEP 项目若另有同版箱体平展，可加 `--flat "<平展.step>"`。在 Windows 处理 ICS 时程序从原件副本取可识别箱体的平展。
+3. `auto` 通过本机 CAD 程序、装配层级、实体名称及几何接触关系识别产品和包装，生成本次 STEP、实体清单、作业单和核对图。检查 `status` 与 `drawing`。证据不足的件会自动列明，材质未给出的格子留空。独立扣件仅作装配参考，纸板上的开孔以真实板形为准。需要确认生产工艺时可询问本单刀图或工艺尺寸，继续完成已有依据的分件。[自动识别与作业单](references/job.md)
+4. 用户有同版工艺依据、要按既有作业单改稿或另要机用路径时，沿用该次 `step` 和 `job` 执行 `python scripts/draw.py build "<STEP>" "<作业单>" "<新成果.dwg或.dxf>"`。机用另加 `--machine-paths "<新目录>"`，回读 `manifest.json` 中的片数、尺寸及跳过件。
+5. 对照返回的 `report` 检查各页分件、尺寸碰撞、孔槽与折位、每套用量和待核项。检查整框视图和逐页打印效果，按本页图幅、尺寸疏密与净空调尺寸数字的字高，留意窄槽和尺寸链。尺寸穿线、数字重叠时修正后另出一版。只能交参考稿时说明受影响的页和原因。通过宿主的文件交付功能附回实际 `drawing`。若只差回传，保存该文件与核验所用文件，按上表续传。
 
 ## 制图与制造边界
 

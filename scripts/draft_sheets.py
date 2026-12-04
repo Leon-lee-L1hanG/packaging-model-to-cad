@@ -317,6 +317,10 @@ def discard_dimension(space, dim):
         space.doc.blocks.delete_block(name,safe=False)
 
 
+class RadiusClearanceError(ValueError):
+    """No position beside this arc is readable at the attempted text height."""
+
+
 def local_radius_dimension(space, arc, specified, hole, geometry, previous, h):
     """Place the native radius leader beside a point on this arc in its own plane."""
     center = Vec2(arc.ocs().to_wcs(arc.dxf.center))
@@ -343,7 +347,7 @@ def local_radius_dimension(space, arc, specified, hole, geometry, previous, h):
             if clear:
                 return radial
             discard_dimension(space, radial)
-    raise ValueError("圆弧周围放不下可读的半径尺寸，请调整视图或指定实际弧上的 angle。")
+    raise RadiusClearanceError("圆弧周围放不下可读的半径尺寸，请调整视图或指定实际弧上的 angle。")
 
 
 def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, views=()):
@@ -466,8 +470,14 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
             hole=next((hole for hole in openings if arc in hole["edges"]),None)
             if definition.get("placement")=="inside" and not hole:
                 raise ValueError("内部半径尺寸须取自闭合内孔的圆弧。")
-            result.append(local_radius_dimension(space, arc, definition.get("angle"),
-                         hole if definition.get("placement") != "outside" else None, geometry, result, h))
+            try:
+                radial = local_radius_dimension(space, arc, definition.get("angle"),
+                             hole if definition.get("placement") != "outside" else None, geometry, result, h)
+            except RadiusClearanceError:
+                for dimension in result:
+                    discard_dimension(space,dimension)
+                raise
+            result.append(radial)
             placements.append("near_arc")
             continue
         if dtype == "diameter":
@@ -654,9 +664,11 @@ def sheet_notes(part, spec, method, ext):
     elif layout is not None:
         raise ValueError("有拼版标记时须同时提供上机尺寸。")
     th = part.get("thickness_mm") or part.get("wall_mm")
-    material = spec.get("material") or part.get("material") or "待填写"
-    if th:
+    material = spec.get("material") or part.get("material") or ""
+    if th and material:
         material += "，厚 " + fmt(th) + " mm"
+    elif th and not formed:
+        values.append("实测厚度 " + fmt(th) + " mm")
     qty = part.get("quantity",spec.get("quantity"))
     name = spec.get("name") or part.get("name") or part["id"]
     notes = as_lines(spec.get("notes", part.get("notes")))
@@ -729,9 +741,46 @@ def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
     report, job = data(geometry_report),data(job)
     if report.get("step_sha256") and job.get("step_sha256") and str(job["step_sha256"]).lower()!=report["step_sha256"]:
         raise ValueError("作业单与分件几何的 STEP 哈希不一致，请核对原始模型版本。")
-    title_values = effective_title_values(job)
     if source.units!=4 or str(report.get("units","mm")).lower()!="mm":
         raise ValueError("几何图和报告均须以毫米为单位。")
+    title_values = effective_title_values(job)
+    doc,sheets = compose_sheets(source,report,job,title_values)
+    # Balancing the model frames can enlarge the border around a small part.
+    # Redraw its native dimensions at that frame's scale, keeping witness
+    # points and measurements tied to the original part. The STEP is read once.
+    minimum_heights = {}
+    for sheet in sheets:
+        target = min(5.,sheet["dimension_target_paper_mm"])
+        if sheet["dimension_paper_height_mm"] < target*.95 and sheet["dimension_values_mm"]:
+            frame = sheet["frame_mm"]
+            # Extremely small details in a mixed-size set still need room for
+            # their actual geometry, as well as a legible zoomed print layout.
+            span = max(abs(v) for v in sheet["dimension_values_mm"])
+            minimum = min(target*(frame[3]-frame[1])/210.,span/8.)
+            if minimum > 1.05*sheet["dimension_text_height_mm"]:
+                minimum_heights[sheet["id"]] = minimum
+    if minimum_heights:
+        # Seed the second pass with the proven model-space sizes. Unaffected
+        # pages usually finish in a single render.
+        previous = {s["id"]:s for s in sheets}
+        doc,sheets = compose_sheets(source,report,job,title_values,minimum_heights,previous)
+    target=Path(out_dxf)
+    target.parent.mkdir(parents=True,exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as td:
+        path=Path(td)/"sheet.dxf"
+        doc.saveas(path)
+        reopened=ezdxf.readfile(path)
+        checked=reopened.audit()
+        if checked.errors or checked.fixes:
+            raise ValueError("排版 DXF 回读审计失败。")
+        expected=sum(len(s["dimension_values_mm"]) for s in sheets)
+        if len(reopened.modelspace().query("DIMENSION"))!=expected:
+            raise ValueError("原生尺寸回读数量不符。")
+        os.replace(path,target)
+    return {"units":"mm","sheets":sheets,"production_release":False,"native_dimensions":expected}, reopened
+
+
+def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=None):
     doc = ezdxf.new("R2013")
     doc.units = 4
     doc.header["$MEASUREMENT"]=1
@@ -822,23 +871,38 @@ def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
                 if labelname:
                     view_labels.append(plain_text(space,labelname,(vx+vw/2,vy+vh+h*.33),h*.65,"INFO",TextEntityAlignment.CENTER))
                     view_tops.append(vy+vh)
-        # Use the finished frame as the paper scale. A large flat and a small
-        # perforated insert can otherwise print with very different numeral sizes.
-        paper_text=4.5
-        dim_h=1.55*h
+        prior = previous.get(key,{}) if previous else {}
+        paper_text=prior.get("dimension_target_paper_mm",6.5)
+        dim_h=prior.get("dimension_text_height_mm",1.55*h)
         gaps=[v["view_gap"] for v in features if v.get("view_gap") is not None]
         height_cap=math.inf
+        clear_height=0.
         dimension_geometry=[e for e in drawn if e.dxf.layer!=names.get("ISO")]
         # Geometry and note text stay fixed while trying different heights for labels.
         outline_bounds=bbox.extents(drawn)
         rows,note_width,note_height,note_extent=note_layout(sheet_notes(part,spec,method,ext))
+        # Keep an unresolved dense sheet readable when none of the attempted
+        # sizes removes the conflict; the collision remains in its report.
+        height_floor = 3.5*max(outline_bounds.size.x/(297-28-7-note_width),outline_bounds.size.y/(196-47))
         for attempt in range(12):
             if category in ("pallet","epe"):
                 for label, top in zip(view_labels,view_tops):
                     label.dxf.height = dim_h*2.5/paper_text
                     anchor = label.dxf.align_point
                     label.set_placement((anchor.x,top+.9*label.dxf.height),align=TextEntityAlignment.CENTER)
-            dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),dimension_geometry,ext,dim_h,flat,features,openings,part.get("views",[]))
+            try:
+                dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),dimension_geometry,ext,dim_h,flat,features,openings,part.get("views",[]))
+            except RadiusClearanceError:
+                # A larger numeral may fail in an arc pocket even though its
+                # previously rendered size fits. Keep all original dimensions.
+                height_cap=min(height_cap,clear_height or dim_h)
+                if attempt==11 or (not clear_height and dim_h<=height_floor):
+                    raise
+                dim_h=clear_height or max(height_floor,dim_h*.75)
+                continue
+            # Sparse sheets can use taller numerals than tightly dimensioned
+            # blanks. Use the count after suppressing duplicate dimensions.
+            paper_text=max(5.,6.5-max(0,len(dims)-2)/6.)
             collisions=label_overlap(dims)
             line_conflicts=dimension_line_collisions(dims,drawn,dim_h)
             warnings=list(part_warnings)
@@ -852,10 +916,21 @@ def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
             # 40 mm) and a 7 mm corridor between the figure and its note.
             scale=max(body.size.x/(297-28-7-note_width), body.size.y/(196-47),30*h/210)
             height=210*scale
-            if gaps and (collisions or line_conflicts):
-                height_cap=min(height_cap,.35*min(gaps))
-            desired=min(paper_text*scale,height_cap)
-            if abs(dim_h-desired)<.025*scale or attempt==11:
+            if collisions or line_conflicts:
+                height_cap=min(height_cap,dim_h)
+                if gaps:
+                    height_cap=min(height_cap,.35*min(gaps))
+            else:
+                clear_height=max(clear_height,dim_h)
+            desired=max(paper_text*scale,(minimum_heights or {}).get(key,0.))
+            if desired>=height_cap:
+                desired=(clear_height+height_cap)/2 if clear_height<height_cap else clear_height
+            desired=max(desired,min(height_floor,dim_h))
+            converged=abs(dim_h-desired)<.025*scale
+            if (converged or attempt>=10) and (collisions or line_conflicts) and clear_height:
+                desired=clear_height
+                converged=False
+            if converged or attempt==11 or (prior and key not in minimum_heights):
                 break
             for d in dims:
                 discard_dimension(space,d)
@@ -886,6 +961,7 @@ def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
             "note_block":{"handle":note.dxf.handle,"paper_height_mm":note_height,"paper_width_mm":note_width,
                           "rows":len(rows)},
             "dimension_text_height_mm":dim_h,"dimension_paper_height_mm":dim_h*210./height,
+            "dimension_target_paper_mm":paper_text,
             "dimension_text_collisions":collisions,"dimension_line_collisions":line_conflicts,"warnings":warnings})
         if "pallet_bom" in part:
             sheets[-1]["pallet_bom"]=part["pallet_bom"]
@@ -893,20 +969,7 @@ def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
     if not sheets:
         raise ValueError("没有可排版的分件。")
     sheets = reframe_sheets(doc,sheets,minimum_frame_mm=job.get("minimum_frame_mm"))
-    target=Path(out_dxf)
-    target.parent.mkdir(parents=True,exist_ok=True)
-    with TemporaryDirectory(dir=target.parent) as td:
-        path=Path(td)/"sheet.dxf"
-        doc.saveas(path)
-        reopened=ezdxf.readfile(path)
-        checked=reopened.audit()
-        if checked.errors or checked.fixes:
-            raise ValueError("排版 DXF 回读审计失败。")
-        expected=sum(len(s["dimension_values_mm"]) for s in sheets)
-        if len(reopened.modelspace().query("DIMENSION"))!=expected:
-            raise ValueError("原生尺寸回读数量不符。")
-        os.replace(path,target)
-    return {"units":"mm","sheets":sheets,"production_release":False,"native_dimensions":expected}, reopened
+    return doc,sheets
 
 
 if __name__=="__main__":

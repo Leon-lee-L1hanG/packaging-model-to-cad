@@ -17,7 +17,7 @@
 | 原生 ICS → DWG | Windows 电脑版「工作 → 本地电脑」，该机有可运行的 CAXA 3D，以及 AutoCAD Core Console 或 ODA File Converter | “用刚上传的 ICS 生成包装打样 DWG，把文件发给我。” |
 | STEP/STP → DXF | 豆包云电脑，或本地电脑 | “用刚上传的 STEP 生成包装打样 DXF，把文件发给我。” |
 
-只配置本次实际执行出图的设备。仅有云电脑和 ICS 时，可在 CAXA 将模型导出为 STEP，再上传至同一任务。中间作业单由 Agent 准备。材料、数量和工艺可随模型一并说明。[豆包操作说明](references/doubao.md)
+用 `python scripts/draw.py auto "模型.ics" "成果/包装核对图.dwg"` 可直接处理本地附件。云端把输入、输出换成 `.step`、`.dxf`，如有同版箱体平展可另附 `--flat 平展.step`。安装好 CAD 依赖后，出图脚本可离线运行。它根据模型的装配树、箱片及接触几何选件，自动保存本单作业单。资料缺失时材质留空。[豆包操作说明](references/doubao.md)
 
 右下题签保留优纳伯 UNI-PACKING 标识。“以后制图人用张工”保存到当前绘图账户；“只改这张的制图人”仅作用于本单。若需要重发已经生成的图，同事可说“重发刚才那一版”，Agent 会核对原模型、作业单和成果后重新附上。修改同一份模型再出 DXF 时，豆包保留两份稿件。[题签与本单字段](references/job.md)
 

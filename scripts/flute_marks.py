@@ -60,6 +60,10 @@ def _flute_spec(part, spec):
     if use_default and declared is not True and not known_board and (obvious_other or negative):
         return None
     kind = _part_type(part, spec) if use_default and declared is not False else None
+    if flute is None and spec.get("model_review") is True:
+        if (not material and declared is None) or not kind or spec.get("formed_review_only"):
+            # The model alone may not document the board, its type or a host face.
+            return None
     if declared is None and not known_board and use_default:
         # Formed review views carry no cutting path. Their shape alone does not establish stock.
         if flute is None and (part.get("method") or part.get("kind")) in ("views", "section"):

@@ -125,7 +125,7 @@ def add_sheet_layouts(doc, sheets, *, previous_layouts=()):
         zoom = _fit(rect,width,height)
         dim_height = sheet["dimension_text_height_mm"]
         if dim_height>0:
-            zoom = min(zoom, 4.5/dim_height)
+            zoom = min(zoom, sheet.get("dimension_target_paper_mm",4.5)/dim_height)
         px,py = (rect[0]+rect[2])/2,(rect[1]+rect[3])/2
         cx,cy = (left+right)/2,(bottom+top)/2
         w,h = width*zoom+2,height*zoom+2

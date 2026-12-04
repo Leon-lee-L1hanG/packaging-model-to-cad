@@ -1,0 +1,58 @@
+from argparse import Namespace
+from pathlib import Path
+import json
+import sys
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+import cadquery as cq
+from cadquery.occ_impl.exporters.assembly import exportAssembly
+import ezdxf
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from auto_job import auto_draw
+
+
+class FromAttachmentTest(TestCase):
+    def test_native_roles_cutouts_and_blank_material_without_a_job(self):
+        scene = cq.Assembly(name="transport")
+        product = cq.Assembly(name="被包装产品")
+        block = cq.Solid.makeBox(28, 20, 15)
+        product.add(block, name="泡棉护垫")
+        scene.add(product)
+        plate = cq.Workplane("XY").rect(120, 65).extrude(4).val()
+        slotted = cq.Workplane("XY").rect(120, 65).slot2D(36, 8).extrude(4).val()
+        scene.add(plate, loc=cq.Location(cq.Vector(0, 0, -9)), name="平卡")
+        scene.add(slotted, loc=cq.Location(cq.Vector(0, 0, 45)), name="手挽孔侧板")
+        handle = cq.Compound.makeCompound([cq.Solid.makeBox(20, 6, 3),
+                                           cq.Solid.makeBox(8, 3, 2, cq.Vector(6, 1, 4))])
+        scene.add(handle, loc=cq.Location(cq.Vector(0, 0, 63)), name="手挽扣")
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            step = work / "test.step"
+            exportAssembly(scene, str(step))
+            args = Namespace(source=step, output=work / "panels.dxf", flat=None, acad=None, oda=None)
+            result = auto_draw(args)
+            self.assertEqual(result["status"], "review")
+            self.assertEqual(result["sheets"], 2)
+            report = json.loads(Path(result["report"]).read_bytes())["geometry"]
+            self.assertEqual({p["name"]:p["holes"] for p in report["parts"]}, {"平卡":0, "手挽孔侧板":1})
+            self.assertEqual({p["reason"]:len(p["source_solids"]) for p in report["excluded_parts"]},
+                             {"product":1, "reference":2})
+            doc = ezdxf.readfile(result["drawing"])
+            notes = [e.plain_text() for e in doc.modelspace().query('MTEXT[layer=="INFO"]')]
+            self.assertEqual(len(notes), 2)
+            self.assertTrue(all("材质：\n" in s and "实测厚度" in s for s in notes))
+
+    def test_only_product_returns_inventory_without_a_drawing(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            step = work / "a.step"
+            product = cq.Assembly(name="产品")
+            product.add(cq.Solid.makeBox(70, 45, 4), name="平卡")
+            exportAssembly(product, str(step))
+            result = auto_draw(Namespace(source=step, output=work/"a.dxf", flat=None, acad=None, oda=None))
+            self.assertEqual(result["status"], "no_packaging")
+            self.assertIsNone(result["drawing"])
+            self.assertTrue(Path(result["job"]).is_file())
+            self.assertFalse((work/"a.dxf").exists())

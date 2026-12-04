@@ -18,9 +18,9 @@ description: 在豆包工作中用 CAXA ICS 或 STEP/STP 生成包装打样 DWG/
 
 1. 取得原始附件，核对任务实际执行命令的位置。STEP/STP 默认出 DXF，云电脑和本地电脑均可。原生 ICS 在有 CAXA 3D 的授权 Windows 读取，DWG 由 AutoCAD Core Console 或 ODA 写出。云端只有 ICS 时，说明可切至上述本地环境或从 CAXA 导出 STEP 再上传。用户已指定 DWG 时先取得同意才改交 DXF。文件后缀、OLE 文件头或缩略图不能确定材料。
 2. 真实制图前运行 `python scripts/runtime.py status` 核对所需组件。有指定的 `--acad` 或 `--oda` 路径时对探测和写图使用同一参数。匹配后才执行 `python scripts/runtime.py ensure`。后续 CAD 命令中的 `python` 使用返回的解释器。[设备与离线安装](../../references/doubao.md)
-3. 每份方案使用独立工作目录。ICS 运行 `python scripts/draw.py prepare-attachment "<原始ICS>" "<本单工作目录>"`，保留返回的 STEP 和清单。STEP/STP 将原附件按模型名保存在本单目录，运行 `python scripts/draw.py inspect "<本单STEP>" --output "<本单目录>/inventory.json"`。后续保持同一份 STEP 和原文件名。由 Agent 绑定本次 `step_sha256` 编制作业单。如有 `source_product_name` 用它辅助定位，再核对结构、数量与材料来源。用户已说无法补资料时，能确定的包装件先出审图，逐件写明影响下料的缺项。[选件与作业单](../../references/job.md)
-4. 常规 DXF 用 `python scripts/doubao_step.py "<STEP>" "<本单作业单>" "<成果目录>"`，同名新稿自动取 `_v2` 等后缀。要 DWG、指定名称或机用文件时，用 `python scripts/draw.py build "<STEP>" "<作业单>" "<新成果路径.dwg或.dxf>"`，机用另加 `--machine-paths "<新目录>"`。机用受阻且用户也要审图时，单独生成工程图，说明哪些件缺什么依据。
-5. 检查返回的报告、分件、数量、各页尺寸冲突及待核项。附回实际 `drawing`，名字以命令返回为准，平台仅收 ZIP 时把该 CAD 放入 ZIP。请求机用的核对 `manifest.json`，一并交付对应的单件 DXF 和清单。用户只要求审图时交对应的工程 CAD。
+3. 将本次原附件保存到独立任务目录。新模型直接执行 `python scripts/draw.py auto "<原始ICS或STEP>" "<成果目录>/模型名_包装核对图.dwg或.dxf"`。云端 STEP 另外取得同版平展时可加 `--flat "<平展.step>"`。程序按装配树、真实几何和接触关系自动选件与出图，保存本次实测清单和作业单。产品归属由程序判断，材质未给出时留空。只有实际加工方式缺依据时，再向用户要对应的工艺尺寸或参考图。[自动选件与适用范围](../../references/job.md)
+4. 读取返回的 `status` 和 `drawing`。状态为 `no_packaging` 时说明可识别的包装件为空。重画或应用已确认的生产资料时，复用返回的 `step`、`job`，将改动写入作业单副本，运行 `python scripts/draw.py build "<STEP>" "<作业单>" "<新成果路径.dwg或.dxf>"`。本单另外要求机用文件时加 `--machine-paths "<新目录>"` 并核对工艺。
+5. 检查返回的报告、分件、数量、各页尺寸冲突及待核项。分别看整框视图与逐页纸面，尺寸数字按本页空间调到可读，核对数字间距及外标位置。附回实际 `drawing`，名字以命令返回为准，平台仅收 ZIP 时把该 CAD 放入 ZIP。请求机用的核对 `manifest.json`，一并交付对应的单件 DXF 和清单。用户只要求审图时交对应的工程 CAD。
 
 从 `source_assembly_paths`、本单装配和 BOM 核对每个包装实体，被包产品及采购扣件留作参考；最终说明 `unresolved_parts`。有摇盖的整箱按当前成型与原生平展逐板对应。Windows 可用随包脚本从副本取得 Plano，云端需要本单原生平展 STEP 才能验证该类展开。手挽扣实体或安装干涉不等于纸板有通孔；先查该板自身的中面、内切口及同版刀图。[分件、手孔和整箱平展](../../references/job.md)
 

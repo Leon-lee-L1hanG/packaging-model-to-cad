@@ -27,6 +27,17 @@ def _bounds(shape):
     return list(bounds.Get())
 
 
+def _label_text(attr):
+    value = attr.Get().ToExtString().strip()
+    # Some STEP exporters store Chinese UTF-8 bytes as Latin-1 code points.
+    # Decode only reversible sequences that actually recover CJK characters.
+    try:
+        decoded = value.encode("latin1").decode("utf8")
+    except UnicodeError:
+        return value
+    return decoded if any("\u3400" <= c <= "\u9fff" for c in decoded) else value
+
+
 def _assembly_paths(tool, bodies, definitions):
     """Match each leaf occurrence to its world placement and its actual assembly ancestors."""
     from OCP.TDataStd import TDataStd_Name
@@ -60,15 +71,25 @@ def _assembly_paths(tool, bodies, definitions):
                 pending.append((target, placement, path, ancestors + (label,)))
         elif XCAFDoc_ShapeTool.IsAssembly_s(label):
             attr = TDataStd_Name()
-            name = attr.Get().ToExtString().strip() if label.FindAttribute(TDataStd_Name.GetID_s(), attr) else ""
+            name = _label_text(attr) if label.FindAttribute(TDataStd_Name.GetID_s(), attr) else ""
             branch = path + (name,) if name else path
             components = TDF_LabelSequence()
             XCAFDoc_ShapeTool.GetComponents_s(label, components)
             for i in range(1, components.Length()+1):
                 pending.append((components.Value(i), location, branch, ancestors + (label,)))
-        elif path:
+        else:
             members = TopTools_IndexedMapOfShape()
             TopExp.MapShapes_s(XCAFDoc_ShapeTool.GetShape_s(label), TopAbs_SOLID, members)
+            # A purchased component may be one named STEP product with several solids.
+            # Its label identifies their shared parent, not the individual bodies.
+            if members.Extent() > 1:
+                attr = TDataStd_Name()
+                if label.FindAttribute(TDataStd_Name.GetID_s(), attr):
+                    parent = _label_text(attr)
+                    if parent:
+                        path = path + (parent,)
+            if not path:
+                continue
             for member in members:
                 for index in occurrences.get(placement_key(member, location), ()):
                     paths.setdefault(index, set()).add(path)
@@ -106,7 +127,7 @@ def _product_names(assembly_reader, bodies, assembly_paths):
             attr = TDataStd_Name()
             name = ""
             if members.Extent() == 1 and label.FindAttribute(TDataStd_Name.GetID_s(), attr):
-                name = attr.Get().ToExtString().strip()
+                name = _label_text(attr)
             for member in members:
                 idx = definitions.FindIndex(member.Located(identity))
                 if idx:

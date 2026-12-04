@@ -24,9 +24,9 @@
 
 ## 执行流程
 
-1. 取得本次原始附件。先运行 `python scripts/runtime.py status` 核对当前执行环境支持的输入和输出；具备本次格式所需组件后，运行 `python scripts/runtime.py ensure`。后续命令都用其返回的 `python` 路径。本地 ICS 运行 `python scripts/draw.py prepare-attachment "<原始模型.ics>" "<新工作目录>"`，CAXA 导出 STEP 后返回实体清单。已有 STEP 时运行 `python scripts/draw.py inspect "<收到的模型.step>"`。
-2. 对照对话、模型与实测清单，由 Agent 在任务内准备 `job.json`，写入本次 `step_sha256`，复用该次 STEP。只有选件或下料方式存在实际歧义时才向用户补问。[作业单字段](job.md) · [制图规则](drawing-conventions.md)
-3. DWG 运行 `python scripts/draw.py build "<本单的STEP>" "<本单job.json>" "<成果目录>/模型名_打样图.dwg"`，默认自动查找写入程序，也可通过 `--acad` 或 `--oda` 指定。DXF 运行 `python scripts/doubao_step.py "<本单的STEP>" "<本单job.json>" "<成果目录>"`。读取成功结果中的 `drawing`，将该文件通过豆包的成果工具附回任务；若界面以 ZIP 回传则在 ZIP 内包含实际 CAD。
+1. 取得本次原始附件。运行 `python scripts/runtime.py status` 核对当前执行环境；具备所需原生组件后运行 `python scripts/runtime.py ensure`。后续命令使用其返回的解释器。
+2. 新单直接执行 `python scripts/draw.py auto "<本次附件>" "<成果目录>/模型名_包装核对图.dwg或.dxf"`。纯 STEP 的云端任务可用 `python scripts/doubao_step.py "<收到的模型.step>" "<成果目录>"`。有同版原生平展时可附 `--flat "<平展.step>"`。选件、箱片配对、开孔核对和分件工单均由本地程序完成。[识别范围与作业单字段](job.md)
+3. 将成功结果中 `drawing` 指向的实际文件附回任务。平台只支持 ZIP 时放入该 CAD。保存 `step` 和 `job` 供改稿。用户给出同版工艺、数量或题签后，可在该单副本中补齐，再按 `build` 命令另存。
 
 只需重发时，保留原任务的 STEP、作业单、CAD 和相邻报告，运行 `python scripts/draw.py verify-delivery "<原STEP>" "<原作业单>" "<已有CAD>"`。三份文件的 SHA-256 均与出图报告一致后，直接把该文件附回原对话。用户改动了字段或要求更新输出时，复制原作业单，以新文件名生成。豆包 DXF 入口自动避开已有图和报告，第二稿使用 `_v2`。旧报告无法核对作业单时，辨明需要的是历史文件、人工改稿还是按当前工单重出。
 

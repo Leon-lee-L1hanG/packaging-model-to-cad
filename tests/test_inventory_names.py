@@ -40,3 +40,6 @@ class InventoryNamesTest(unittest.TestCase):
             result = inventory(path)
         by_position = {round(b["bbox_mm"][0]): b.get("source_product_name") for b in result["solids"]}
         self.assertEqual(by_position, {20: "PadA", 50: "PadB", 80: None, 110: None})
+        for body in result["solids"]:
+            if round(body["bbox_mm"][0]) in (80, 110):
+                self.assertIn("MultipleSolids", body["source_assembly_paths"][0])

@@ -1,12 +1,13 @@
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import ezdxf
 from ezdxf import bbox
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from draft_sheets import draw_frame
+from draft_sheets import draft_sheets_with_readback, draw_frame
 from part_categories import part_category
 from sheet_frames import MAX_FRAME_RATIO, reframe_sheets
 
@@ -41,6 +42,46 @@ def old_drawing():
 
 
 class RowLayouts(unittest.TestCase):
+    def test_native_numerals_fit_mixed_frames_and_actual_viewports(self):
+        source = ezdxf.new()
+        source.units = 4
+        parts, specs = [], []
+        for key, width, height in [("blank",1250.,1100.),("pad",405.,205.)]:
+            cut,fold = key+"_CUT",key+"_FOLD"
+            source.layers.new(cut)
+            source.layers.new(fold)
+            points=[(0,0),(width,0),(width,height),(0,height),(0,0)]
+            for a,b in zip(points,points[1:]):
+                source.modelspace().add_line(a,b,dxfattribs={"layer":cut})
+            parts.append({"id":key,"method":"profile","layers":{"CUT":cut,"FOLD":fold}})
+            spec={"id":key,"name":"蜂窝板","material":"蜂窝板","auto_feature_dimensions":False}
+            if key=="blank":
+                spec["dimensions"]=[]
+                for x in [200,500,750]:
+                    source.modelspace().add_line((x,0),(x,height),dxfattribs={"layer":fold})
+                    spec["dimensions"].append({"type":"x","p1":[0,0],"p2":[x,0]})
+            specs.append(spec)
+
+        with TemporaryDirectory() as tmp:
+            report,doc=draft_sheets_with_readback(source,{"parts":parts},{"parts":specs},Path(tmp)/"mixed.dxf")
+        blank,pad=report["sheets"]
+        self.assertEqual(report["native_dimensions"],7)
+        self.assertGreater(pad["paper_layout"]["dimension_text_height_mm"],blank["paper_layout"]["dimension_text_height_mm"])
+        self.assertGreater(pad["dimension_paper_height_mm"],3.5)
+        for sheet in (blank,pad):
+            self.assertFalse(sheet["dimension_text_collisions"] or sheet["dimension_line_collisions"])
+            page = doc.layouts.get(sheet["paper_layout"]["name"])
+            view, = page.query('VIEWPORT[layer=="SHEET_VIEWPORT"]')
+            x0,y0,x1,y1 = sheet["frame_mm"]
+            dimensions = [e for e in doc.modelspace().query("DIMENSION") if x0<e.dxf.defpoint.x<x1]
+            self.assertEqual(len(dimensions),len(sheet["dimension_values_mm"]))
+            for d in dimensions:
+                text, = d.get_geometry_block().query("MTEXT")
+                model_height = text.dxf.char_height
+                self.assertAlmostEqual(model_height,d.override().get("dimtxt"))
+                self.assertAlmostEqual(model_height*210/(y1-y0),sheet["dimension_paper_height_mm"])
+                self.assertAlmostEqual(model_height*view.dxf.height/view.dxf.view_height,sheet["paper_layout"]["dimension_text_height_mm"])
+
     def test_two_rows_and_reflow(self):
         doc, legacy = old_drawing()
         saved = doc.layouts.new("手工校样")
