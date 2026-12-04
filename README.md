@@ -14,6 +14,8 @@
 
 > 用刚上传的 STEP 模型生成包装打样图，把可下载的 DXF 发回这条对话。
 
+如果手里是 CAXA 的 `.ics`，先用 CAXA 3D 打开，另存或导出为 STEP，再上传生成的文件。
+
 手机或电脑都在豆包工作对话中提交 STEP、领取 DXF。计算由该任务能调用的 Python 环境完成，正常流程只需安装随包的 CAD 几何依赖。具体用法和附件验收见[豆包操作说明](references/doubao.md)。
 
 下载[最新技能 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad.zip) 后解压，或执行下面的命令。支持目录式技能的 Agent 可把仓库根目录作为名为 `packaging-model-to-cad` 的技能安装。例如在 Codex 中复制到个人技能目录下的同名子目录。使用其他可运行本地命令的 Agent 时，将整个文件夹提供给它，并让它先读根目录的 [SKILL.md](SKILL.md)。

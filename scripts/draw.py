@@ -49,8 +49,16 @@ def publish(files, complete_dir=None):
 
 
 def step_input(path):
-    if path.suffix.lower() not in (".stp", ".step") or not path.is_file():
-        raise ValueError("请选择现有 STEP/STP；ICS 先用 export-ics 导出一次。")
+    if not path.is_file():
+        raise ValueError(f"找不到模型文件：{path}")
+    suffix = path.suffix.lower()
+    if suffix == ".ics":
+        raise ValueError("收到 .ics 附件，此入口需要 STEP/STP。若是 CAXA 3D 包装模型，请在 CAXA 3D 中打开并导出 STEP，将生成的 .step 或 .stp 文件上传到当前对话。")
+    if suffix not in (".stp", ".step"):
+        raise ValueError("请选择 .step 或 .stp 模型文件。")
+    with path.open("rb") as stream:
+        if stream.read(8) == bytes.fromhex("D0CF11E0A1B11AE1"):
+            raise ValueError("这个文件使用 OLE 复合文档格式。请用原建模软件打开并导出 STEP，再提供导出的 .step 或 .stp 文件。")
     return path.resolve()
 
 
@@ -124,11 +132,12 @@ def prepare_attachment(source, work_dir):
 
 
 def build(args):
+    source = step_input(args.step)
+
     from draft_sheets import draft_sheets_with_readback
     from dwg_io import check_process_styles, write_dwg
     from model_geometry import digest, prepare_geometry_with_readback
 
-    source = step_input(args.step)
     target = args.output.resolve()
     if target.suffix.lower() not in (".dxf", ".dwg"):
         raise ValueError("请选择 .dwg 或 .dxf 输出。")
@@ -224,9 +233,10 @@ def main():
             values = load_profile(path)
         result = {"profile": str(path), "title_values": values}
     else:
+        source = step_input(args.step)
         from step_inventory import inventory
 
-        result = inventory(step_input(args.step))
+        result = inventory(source)
         if args.output:
             if args.output.suffix.lower() != ".json":
                 raise ValueError("选件清单应保存为 .json。")

@@ -13,8 +13,6 @@ def main():
     parser.add_argument("job", type=Path, help="Agent 根据模型与对话生成的内部作业单")
     parser.add_argument("destination", type=Path, help="本次任务的成果目录")
     args = parser.parse_args()
-    if args.step.suffix.lower() not in (".step", ".stp"):
-        parser.error("请在豆包任务中附上 .step 或 .stp 包装模型。")
     target = args.destination / (args.step.stem + "_打样图.dxf")
     result = build(argparse.Namespace(step=args.step, job=args.job, output=target, machine_paths=None,
                                       acad=None, oda=None))
