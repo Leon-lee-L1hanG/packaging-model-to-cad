@@ -2,6 +2,7 @@
 import math
 import re
 from functools import lru_cache
+from itertools import permutations
 
 import cadquery as cq
 
@@ -37,6 +38,34 @@ def _locating_faces(shape):
     return faces
 
 
+def _carton_plane(shapes, references):
+    """Align perpendicular planes of real panels, keeping the nearest drawing axes."""
+    directions = []
+    for i in sorted(references):
+        for face in shapes[i].Faces():
+            if face.geomType() != "PLANE":
+                continue
+            normal = face.normalAt()
+            for entry in directions:
+                if abs(normal.dot(entry[1])) > 1 - 1e-8:
+                    entry[0] += face.Area()
+                    break
+            else:
+                directions.append([face.Area(), normal])
+    directions.sort(key=lambda entry: entry[0], reverse=True)
+    if not directions:
+        return None
+    primary = directions[0][1]
+    secondary = next((n for _, n in directions if abs(n.dot(primary)) < 1e-8), None)
+    if secondary is None:
+        return None
+    axes = [primary, secondary, primary.cross(secondary).normalized()]
+    x, _, z = max(permutations(axes), key=lambda p: abs(p[0].x)+abs(p[1].y)+abs(p[2].z))
+    if abs(x.x) > 1 - 1e-12 and abs(z.z) > 1 - 1e-12:
+        return None
+    return cq.Plane((0, 0, 0), xDir=x if x.x >= 0 else -x, normal=z if z.z >= 0 else -z)
+
+
 def classify_surrounding(solids, inventory, *, product_ids, carton_ids, packaging_ids, hardware_ids=()):
     """Return inserts, unresolved and assembly notes keyed by one-based STEP solid index.
 
@@ -49,6 +78,11 @@ def classify_surrounding(solids, inventory, *, product_ids, carton_ids, packagin
     boxes={i:r["bbox_mm"] for i,r in rows.items()}
     products,carton,boards,hardware=map(set,(product_ids,carton_ids,packaging_ids,hardware_ids))
     boards-=products|carton|hardware
+    plane = _carton_plane(shapes,carton or boards) if boards and (hardware or carton) else None
+    if plane is not None:
+        from step_inventory import _bounds
+        shapes = {i:plane.toLocalCoords(s) for i,s in shapes.items()}
+        boxes = {i:_bounds(s.wrapped) for i,s in shapes.items()}
     unused=rows.keys()-(products|carton|boards|hardware)
     result={"inserts":{},"unresolved":{},"notes":{}}
 

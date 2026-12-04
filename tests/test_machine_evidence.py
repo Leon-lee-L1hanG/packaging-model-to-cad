@@ -65,6 +65,23 @@ class MachineEvidenceTests(unittest.TestCase):
         self.assertEqual(paths.units, 4)
         self.assertTrue(all(e.dxf.layer == "CUT" for e in paths.modelspace()))
 
+    def test_measured_clearance_holds_only_that_parts_toolpath(self):
+        board, sleeve = self.job["parts"][:2]
+        note = "扣壳与本板相交约 3.5 mm，装配让位尺寸待核。"
+        board["notes"] = note  # Existing jobs emitted this note before the structured field.
+        self.save([board])
+        with self.assertRaisesRegex(ValueError, "3.5 mm"):
+            build(self.args)
+        self.assertFalse(self.args.machine_paths.exists())
+        board.update(notes="", machine_hold_reasons=[note])
+        self.save([board, sleeve])
+        build(self.args)
+        manifest = json.loads((self.args.machine_paths / "manifest.json").read_bytes())
+        self.assertEqual([p["id"] for p in manifest["parts"]], [sleeve["id"]])
+        held, = manifest["skipped"]
+        self.assertEqual((held["id"], held["status"], held["reason"]), (board["id"], "held", note))
+        self.assertEqual(len(list(self.args.machine_paths.glob("*.dxf"))),1)
+
 
 if __name__ == "__main__":
     unittest.main()

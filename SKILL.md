@@ -17,6 +17,8 @@ description: 将 CAXA ICS 或 STEP/STP 包装模型做成可编辑的 DWG/DXF �
 
 ## 用本次附件出图
 
+一次收到多套 STEP 时，运行 `python scripts/doubao_step.py "<原始模型目录>" "<成果目录>"`。每个模型的同版平展可命名为 `主文件名-flat.step`。命令生成含逐案回执和实际 DXF 的 ZIP。
+
 1. 从宿主取得原始附件，每个方案使用独立的任务目录。运行 `python scripts/runtime.py status`，核对本机识别的输入与输出。已指定 AutoCAD 或 ODA 路径时，把同一 `--acad` 或 `--oda` 参数传给 `status` 和 `build`。有授权的 Windows 可用 CAXA 3D 读取 ICS，用 AutoCAD Core Console 或 ODA 写 DWG。STEP/STP 可直接出 DXF。明确指定格式时，切换格式先征得用户同意。
 2. 实际出图前运行 `python scripts/runtime.py ensure`，使用返回的解释器执行 `python scripts/draw.py auto "<原始ICS或STEP>" "<成果路径.dwg或.dxf>"`。纯 STEP 项目若另有同版箱体平展，可加 `--flat "<平展.step>"`。在 Windows 处理 ICS 时程序从原件副本取可识别箱体的平展。
 3. `auto` 通过本机 CAD 程序、装配层级、实体名称及几何接触关系识别产品和包装，生成本次 STEP、实体清单、作业单和核对图。检查 `status` 与 `drawing`。证据不足的件会自动列明，材质未给出的格子留空。独立扣件仅作装配参考，纸板上的开孔以真实板形为准。需要确认生产工艺时可询问本单刀图或工艺尺寸，继续完成已有依据的分件。[自动识别与作业单](references/job.md)

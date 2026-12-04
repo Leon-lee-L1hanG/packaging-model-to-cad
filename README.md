@@ -4,9 +4,9 @@
 
 ## 同事在豆包安装或看样
 
-一位同事下载豆包 ZIP，整包转发给其他人即可。收到包的同事把 ZIP 附在豆包「工作」任务里，发送下面这句话。安装技能和领取现成样图都无需安装 Python、CAXA 或绘图依赖。[下载豆包技能 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip)
+在豆包「插件 · 技能 · 伙伴 → 技能 → 添加 → 上传技能」选择豆包 ZIP，可将技能装在账号里。团队可转发同一安装包。只需临时看样时，也可把 ZIP 附在「工作」对话并发送下面这句话。安装和看现成样图都无需准备 CAD 运行环境。[下载豆包技能 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip)
 
-> 请安装或更新附件中的 packaging-model-to-cad 技能，把随包的示例 DWG 和 DXF 原文件发给我。
+> 请在当前任务使用附件中的 packaging-model-to-cad，把随包的示例 DWG 和 DXF 原文件发给我。
 
 也可以直接下载样图或解压 ZIP，在 CAD 中打开。模型空间里可按 1:1 毫米检查，打印时选择底部的“图纸01”“图纸02”等横向 A4 布局。[示例 DWG](examples/fixture.dwg) · [示例 DXF](examples/fixture.dxf)
 
@@ -16,6 +16,7 @@
 | --- | --- | --- |
 | 原生 ICS → DWG | Windows 电脑版「工作 → 本地电脑」，该机有可运行的 CAXA 3D，以及 AutoCAD Core Console 或 ODA File Converter | “用刚上传的 ICS 生成包装打样 DWG，把文件发给我。” |
 | STEP/STP → DXF | 豆包云电脑，或本地电脑 | “用刚上传的 STEP 生成包装打样 DXF，把文件发给我。” |
+| 多套 STEP → 一包 DXF | 豆包云电脑，或本地电脑 | “用这个技能批量处理附件里的模型，同名的 -flat 是箱体平展，把各套 DXF 和回执打包发给我。” |
 
 用 `python scripts/draw.py auto "模型.ics" "成果/包装核对图.dwg"` 可直接处理本地附件。云端把输入、输出换成 `.step`、`.dxf`，如有同版箱体平展可另附 `--flat 平展.step`。安装好 CAD 依赖后，出图脚本可离线运行。它根据模型的装配树、箱片及接触几何选件，自动保存本单作业单。资料缺失时材质留空。[豆包操作说明](references/doubao.md)
 

@@ -7,12 +7,18 @@ description: 在豆包工作中用 CAXA ICS 或 STEP/STP 生成包装打样 DWG/
 
 在含 `scripts`、`examples` 的技能根目录执行。豆包专包解压后即为该目录。只有宿主成功附回用户可领取的文件，才算完成交付。
 
+要在新对话重复调用，请通过豆包「插件 · 技能 · 伙伴 → 技能 → 添加 → 上传技能」安装 ZIP；仅将 ZIP 解压在当前云电脑时，向用户说明生效范围为本任务。
+
 | 本次请求 | 处理方式 |
 | --- | --- |
 | 仅安装或看样 | 安装或更新按宿主注册技能。看样直接回传预制的 `examples/fixture.dwg` 或 `.dxf`，说明这是随包样图。无需准备出图环境。 |
 | 调整题签、修旧图字体 | “以后使用”在后续绘图的同一执行账户运行 `python scripts/draw.py title-profile --set 制图人 张工`。“仅本单”用该单 `title_values`。旧图双击可见中文的，可用 AutoCAD 的 `SCRIPT` 运行随包 `scripts/repair-sheet-fonts.scr` 并另存。 |
 | 重发刚生成的图 | 在原任务目录用 `python scripts/draw.py verify-delivery "<对应STEP>" "<原作业单>" "<已有CAD>"`。成功即附回返回的 `drawing`。无需装库或重画。报告过旧、文件被手改或版本不符时辨明用户要的稿件。 |
 | 修改上一版 | 保留手改稿和已确认工艺，以用户选定的版次为准。沿用同版 STEP，复制原作业单，只改所指字段，再出一版。 |
+
+## 成批发送模型
+
+多套 STEP 一起发来时，把本批原始模型放在同一输入目录。每套一个主模型，可选平展用相同主名加 `-flat.step`。运行 `python scripts/doubao_step.py "<模型目录>" "<成果目录>"`，用命令返回的 `archive` 附回整个 ZIP。打开其中的 `results.json` 逐案说明张数、件数及失败原因。程序读取模型并生成 CAD，宿主负责运行脚本与回传文件。
 
 ## 发送本次模型并领取 CAD
 

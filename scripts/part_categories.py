@@ -15,7 +15,8 @@ _PRODUCT_NAME = re.compile(
     r"\b(?:product|payload|motor|controller|machine body|equipment|chassis)\b", re.I)
 _PACK_MATERIAL = re.compile(r"瓦楞|纸板|蜂窝纸|泡棉|珍珠[棉绵綿]|发泡聚乙烯|\b(?:EPE|EVA|corrugated|foam|cardboard)\b",re.I)
 _GENERIC_LEAF = re.compile(r"(?:open cascade step translator.*|(?:零件|部件|实体|设计|part|solid|body|shape|component|none|unnamed)[\s.()_\d-]*|[\d._-]+)", re.I)
-_PRODUCT_GROUP = re.compile(r"(?:产品|被包装产品|被包物|产品本体|主机|整机|设备本体|product|payload)(?:[ _-]*(?:总成|总装|装配|assembly))?[ _-]*\d*",re.I)
+_PRODUCT_GROUP = re.compile(r"(?:产品|被包装产品|被包物|产品本体|主机|整机|设备本体|product|payload)"
+                            r"(?:[ _-]*(?:总成|总装|装配(?:体)?|组件|部件|assembly|components?))?[ _-]*\d*",re.I)
 
 
 def _leaf_role(name):

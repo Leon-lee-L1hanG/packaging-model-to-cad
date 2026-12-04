@@ -337,6 +337,11 @@ def export_machine_paths(drawing_dxf, geometry_report, drawing_report, new_outpu
         for i,sheet in enumerate(sheets,1):
             part = by_id[sheet["id"]]
             method = part["method"]
+            holds = part.get("machine_hold_reasons", [])
+            if holds:
+                result["skipped"].append({"id":part["id"],"name":part["name"],"quantity":part["quantity"],
+                                          "status":"held","reason":" ".join(holds)})
+                continue
             if method in ("section","views"):
                 result["skipped"].append({"id":part["id"],"reason":"成型视图没有下料刀路"})
                 continue
@@ -364,6 +369,9 @@ def export_machine_paths(drawing_dxf, geometry_report, drawing_report, new_outpu
                 info["quantity_basis"] = quantity_basis
             result["parts"].append(info)
         if not result["parts"]:
+            held = [p for p in result["skipped"] if p.get("status")=="held"]
+            if held:
+                raise ValueError("单件加工待核："+" ".join(f"{p['id']} {p['name']}：{p['reason']}" for p in held))
             raise ValueError("当前图只有成型视图，没有可导出的平面加工路径。")
         (package/"manifest.json").write_text(json.dumps(result,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
         package.rename(target)

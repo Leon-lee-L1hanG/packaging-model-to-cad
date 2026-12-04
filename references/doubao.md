@@ -2,9 +2,9 @@
 
 ## 安装和使用
 
-团队内可直接转发 `packaging-model-to-cad-doubao.zip`。同事把这个小包附在豆包「工作」任务里，发下面这句话即可同时安装和看样。
+团队内可直接转发 `packaging-model-to-cad-doubao.zip`。要在账号里保存技能，打开豆包「插件 · 技能 · 伙伴 → 技能 → 添加 → 上传技能 → 选择文件」，上传这个 ZIP 并按页面提示完成。只在当前任务临时试用时，可将 ZIP 附在「工作」对话中，再发送下面这句话。
 
-> 请安装或更新附件中的 packaging-model-to-cad 技能，把随包的预制 DWG 样图发回这里。
+> 请在当前任务使用附件中的 packaging-model-to-cad 技能，把随包的预制 DWG 样图发给我。
 
 只想查看样图也可以解压直接打开 `examples/fixture.dwg` 或 `examples/fixture.dxf`。未收到团队转发包时，也可用下面的 GitHub 链接。
 
@@ -17,6 +17,8 @@
 **发送 STEP，领取 DXF。** 在同一任务附上 `.step` 或 `.stp`。这个流程也适用于豆包云电脑。
 
 > 用刚上传的 STEP 模型生成包装打样图，把可下载的 DXF 发回这条对话。
+
+多套可一起发，请把输入 ZIP 解压到单独目录。例：`箱甲.step`、`箱甲-flat.step`、`箱乙.stp` 表示两套模型。执行 `python scripts/doubao_step.py "<输入目录>" "<成果目录>"`，把返回的 `archive` 附回。压缩包中每份 DXF 带随图报告，`results.json` 记录各套输入指纹和产生的图纸。收到单套无包装或文件损坏时，也要转达该套状态。再次运行会另存一版。
 
 只有 ICS 且当前仅能使用云电脑时，可在 CAXA 3D 中打开模型，另存或导出为 STEP，再发到原对话。手机和网页的独立云端任务需要接入具备原生 CAD 能力的设备或服务，才能直接完成 ICS → DWG。
 

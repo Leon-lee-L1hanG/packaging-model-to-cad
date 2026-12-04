@@ -350,12 +350,13 @@ def local_radius_dimension(space, arc, specified, hole, geometry, previous, h):
     raise RadiusClearanceError("圆弧周围放不下可读的半径尺寸，请调整视图或指定实际弧上的 angle。")
 
 
-def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, views=()):
+def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, views=(), *, native_hinges=False):
     result,placements = [],[]
     used = Counter()
     chains={}
     occupied={}
     details=[]
+    linear_layout = {}
     # Regions, opening identity and measurement provenance come from the
     # reviewed geometry, never from user-supplied coordinates or IDs.
     specs=[{k:v for k,v in s.items() if k not in ("view_bounds","view_gap","opening_id","feature","chain")}
@@ -531,8 +532,42 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
             edge=dim_bounds.extmin.y-spacing if dtype=="x" else dim_bounds.extmax.x+spacing
         tangent,outward=((1,0),(0,-1)) if dtype=="x" else ((0,1),(1,0))
         p1,p2=(outer_witness_anchor(geometry,dim_bounds,definition[k],tangent,outward) for k in ("p1","p2"))
+        if native_hinges or definition.get("feature","").startswith(("opening_","slot_")):
+            linear_layout[len(result)] = (p1,p2,dtype,side,row,dim_bounds,edge)
         result.append(linear(space,p1,p2,dtype,side,row,dim_bounds,h,geometry,edge))
         placements.append(side)
+    # Closely spaced slots can force adjacent dimension labels outside their
+    # own interval. Re-render conflicting linear dimensions on the same side,
+    # testing the actual generated text and witnesses before accepting a move.
+    def conflicts(dims):
+        labels = label_overlap(dims)
+        lines = dimension_line_collisions(dims,geometry,h)
+        affected = {handle for pair in labels for handle in pair}
+        affected.update(item["dimension"] for item in lines)
+        return len(labels)+sum(len(item["intersecting_entities"]) for item in lines),affected
+    score, affected = conflicts(result) if linear_layout else (0,set())
+    for i, (p1,p2,dtype,side,row,bounds,edge) in linear_layout.items():
+        if not score or result[i].dxf.handle not in affected:
+            continue
+        current = result[i]
+        is_x = dtype=="x"
+        base = edge if edge is not None else (bounds.extmin.y-3.8*h*row if is_x else bounds.extmax.x+3.8*h*row)
+        interval = abs((p2.x-p1.x) if is_x else (p2.y-p1.y))
+        shift = interval/2 + h*(1+.42*len(fmt(interval)))
+        for lanes,offset in ((0,-shift),(0,shift),(1,None),(2,None),(1,-shift),(1,shift)):
+            candidate = linear(space,p1,p2,dtype,side,row,bounds,h,geometry,
+                               base+(-1 if is_x else 1)*lanes*2*h,offset)
+            result[i] = candidate
+            trial, new_affected = conflicts(result)
+            if trial<score:
+                discard_dimension(space,current)
+                current = candidate
+                score,affected = trial,new_affected
+                if candidate.dxf.handle not in affected:
+                    break
+            else:
+                result[i] = current
+                discard_dimension(space,candidate)
     return result, details, placements
 
 
@@ -846,7 +881,12 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
             features=[]
             if spec.get("auto_feature_dimensions",True):
                 folds=[e for e in drawn if e.dxf.layer==names.get("FOLD")]
-                features=opening_dimensions(openings,folds)+derived(drawn,names.get("CUT"),names.get("FOLD"),ext,openings)
+                extra=derived(drawn,names.get("CUT"),names.get("FOLD"),ext,openings)
+                if method=="native_carton" and spec.get("dimensions") and spec.get("model_review"):
+                    # The native wall/flap intervals already locate the modeled
+                    # hinges. Cross-panel pitch chains add redundant dimensions.
+                    extra=[d for d in extra if d.get("feature")!="fold_position"]
+                features=opening_dimensions(openings,folds)+extra
             if part.get("profile_front"):
                 features.extend(projection_dimensions(part,drawn,names))
         else:
@@ -891,7 +931,8 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
                     anchor = label.dxf.align_point
                     label.set_placement((anchor.x,top+.9*label.dxf.height),align=TextEntityAlignment.CENTER)
             try:
-                dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),dimension_geometry,ext,dim_h,flat,features,openings,part.get("views",[]))
+                dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),dimension_geometry,ext,dim_h,flat,features,openings,part.get("views",[]),
+                                                       native_hinges=method=="native_carton" and spec.get("model_review") is True)
             except RadiusClearanceError:
                 # A larger numeral may fail in an arc pocket even though its
                 # previously rendered size fits. Keep all original dimensions.

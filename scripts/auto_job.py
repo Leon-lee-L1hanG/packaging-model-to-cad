@@ -13,8 +13,8 @@ import cadquery as cq
 from auto_carton import carton_groups, carton_row
 from auto_pallet import pallet_groups
 from model_geometry import CannotFlatten, constant_profile, discrepancy
-from packing_context import classify_surrounding
-from part_categories import _leaf_role, _PRODUCT_GROUP
+from packing_context import classify_surrounding, _CONTACT_MM, _intersects_boxes
+from part_categories import _leaf_role, _PRODUCT_GROUP, _GENERIC_LEAF, part_category
 from step_inventory import digest, read_solids
 
 
@@ -55,6 +55,38 @@ def profile_or_views(solid, name):
             "profile_x_axis": list(axis.toTuple()), "thickness_mm": profile["thickness_mm"]}
 
 
+def repeated_dividers(solids, rows, names, paths, boards, unknown):
+    """An unnamed instance needs both an identical body and a shared physical locator."""
+    dividers = [j for j in sorted(boards) if re.search(r"刀卡|\bdivider\b", names[j], re.I)]
+    matches = {}
+    if not dividers:
+        return matches
+
+    def touches(i, j):
+        return (_intersects_boxes(rows[i]["bbox_mm"], rows[j]["bbox_mm"], _CONTACT_MM)
+                and solids[i-1].distance(solids[j-1]) <= _CONTACT_MM)
+
+    for i in sorted(unknown):
+        if (names[i] and not _GENERIC_LEAF.fullmatch(names[i])) or len(paths[i]) != 1 or not paths[i][0]:
+            continue
+        located = {}
+        for j in dividers:
+            if paths[i] != paths[j]:
+                continue
+            first, other = solids[j-1], solids[i-1]
+            limit = max(1e-5, first.Volume()*1e-9)
+            if abs(first.Volume()-other.Volume()) > limit:
+                continue
+            anchors = sorted(k for k in boards-{j} if paths[k]==paths[i] and touches(i,k) and touches(j,k))
+            if anchors and discrepancy(first, other.translate(first.Center()-other.Center())) <= limit:
+                located[j] = anchors
+        if located and len({names[j] for j in located}) == 1:
+            j = next(iter(located))
+            matches[i] = (j, f"实体 {i} 与同一装配的具名刀卡 {j} 平移后完整实体双向差为零，"
+                             f"且二者均接触定位包装件 {located[j]}。")
+    return matches
+
+
 def make_job(step, inventory, flat_for):
     if digest(step) != inventory["step_sha256"]:
         raise ValueError("源模型与本次自动清单的指纹不一致。")
@@ -84,33 +116,61 @@ def make_job(step, inventory, flat_for):
         parts.append(pallet)
         taken.update(pallet["solid_indices"])
     boards = {i for i in rows if i not in taken and roles[i] == "packaging"}
+    repeats = repeated_dividers(solids, rows, names, paths, boards, rows.keys()-taken-boards)
+    boards.update(repeats)
     context = classify_surrounding(solids, inventory, product_ids=products, carton_ids=carton_ids,
                                    packaging_ids=boards, hardware_ids=hardware)
     groups = defaultdict(list)
     for i in sorted(boards | context["inserts"].keys()):
         inferred = context["inserts"].get(i)
-        name = inferred["name"] if inferred else names[i]
+        name = inferred["name"] if inferred else names[repeats[i][0] if i in repeats else i]
         stock = None if inferred else _STOCK.search(name)
         material = stock.group(0) if stock else ""
+        basis = (inferred["basis"] if inferred else repeats[i][1] if i in repeats
+                 else "STEP 实体原名及装配路径指向包装分件。")
         notes = context["notes"].get(i, [])
         # Identical names or bounding boxes alone do not establish interchangeable parts.
-        key = (name, material, tuple(notes), tuple(tuple(p) for p in paths[i]))
+        scope = [tuple(p) for p in paths[i]]
+        if part_category({"name":name,"material":material})=="epe":
+            # A mounting location can differ for the same manufactured part.
+            # Preserve any qualified assembly/material names on the path.
+            mount = r"(?:前|后|左|右|上|下)(?:端|侧)?(?:支点|支承位|安装位|定位点)"
+            scope = [p[:-1] if len(p)>1 and re.fullmatch(mount,p[-1]) else p for p in scope]
+        key = (name, material, tuple(notes), tuple(scope))
         for part in groups[key]:
             first = solids[part["solid_indices"][0]-1]
             other = solids[i-1]
-            if (abs(first.Volume()-other.Volume()) <= max(1e-5, first.Volume()*1e-9) and
-                    discrepancy(first, other.translate(first.Center()-other.Center())) <= max(1e-5, first.Volume()*1e-9)):
-                part["solid_indices"].append(i)
+            limit = max(1e-5, first.Volume()*1e-9)
+            if abs(first.Volume()-other.Volume()) > limit:
+                continue
+            translated = discrepancy(first, other.translate(first.Center()-other.Center())) <= limit
+            if not translated:
+                if part_category(part) != "epe":
+                    continue
+                from native_carton import rigid_match
+                try:
+                    rigid_match(first, other)
+                except ValueError:
+                    continue
+                part["representative_rigid_match"] = True
+                part.pop("representative_rotations_z_deg", None)
+            part["solid_indices"].append(i)
+            if i in repeats:
+                part["selection_basis"] += basis
+            if part.get("representative_rigid_match"):
+                part["group_basis"] = "同装配、品名、材料和备注，各珍珠棉实例经刚体旋转及平移后完整实体一致。"
+            else:
                 part["group_basis"] = "同一装配路径、品名、材料和备注，平移后完整实体的双向差集为零。"
                 if part["method"] == "views":
                     part["representative_rotations_z_deg"] = [0]*len(part["solid_indices"])
-                break
+            break
         else:
             part = dict(name=name, role="packaging", material=material, solid_indices=[i],
-                        selection_basis=inferred["basis"] if inferred else "STEP 实体原名及装配路径指向包装分件。",
+                        selection_basis=basis,
                         **profile_or_views(solids[i-1], name))
             if notes:
                 part["notes"] = notes
+                part["machine_hold_reasons"] = list(notes)
             groups[key].append(part)
             parts.append(part)
         taken.add(i)

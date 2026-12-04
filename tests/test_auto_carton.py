@@ -4,9 +4,10 @@ import sys
 import unittest
 
 import cadquery as cq
+import ezdxf
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-from auto_carton import carton_groups, carton_row
+from auto_carton import _dimensions, carton_groups, carton_row
 from step_inventory import read_solids
 
 
@@ -26,6 +27,20 @@ def panels():
 
 
 class AutomaticCartonTest(unittest.TestCase):
+    def test_distinct_flap_depth_and_wall_span_each_have_one_dimension(self):
+        drawing=ezdxf.new().modelspace()
+        # Two wall widths repeat. The narrow panels have different crease elevations.
+        for i,(low,high,lower_flap,upper_flap) in enumerate([(12,96,12,12),(15,91,8,20)]*2):
+            x0,x1 = 60*i+2,60*i+58
+            for y in (low,high):
+                drawing.add_line((x0,y),(x1,y),dxfattribs={"layer":"FOLD"})
+            drawing.add_line((x0-2,20),(x0-2,85),dxfattribs={"layer":"FOLD"})
+            for y in (low-lower_flap,high+upper_flap):
+                # The cut edge can be wider than the actual hinge cylinder.
+                drawing.add_line((x0-1,y),(x1+1,y),dxfattribs={"layer":"CUT"})
+        heights = [abs(d["p1"][1]-d["p2"][1]) for d in _dimensions(drawing) if d["type"]=="y"]
+        self.assertCountEqual(heights,[12,8,20,84,76])
+
     def test_state_selection_and_ambiguous_same_name_families(self):
         p={1:[["source","FEFCO 0230","Closed"]],2:[["source","FEFCO 0230","Closed"]],
            3:[["source","FEFCO 0230","Opened"]],4:[["source","FEFCO 0230","Plano"]]}
@@ -35,6 +50,14 @@ class AutomaticCartonTest(unittest.TestCase):
         self.assertEqual(carton_groups({},p),{})
         overlap={1:[["source","FEFCO 0230","Closed"],["source","FEFCO 0201","Closed"]]}
         self.assertEqual(carton_groups({},overlap),{})
+
+    def test_each_named_sleeve_state_keeps_its_own_panels_and_qty(self):
+        names = {1:"钉舌",2:"长壁板",3:"钉舌",4:"长壁板"}
+        paths = {i:[["装运包装","双片接围框 "+("A" if i<=2 else "B"),"Closed"]]
+                 for i in names}
+        paths[5] = [["装运包装","双片接围框 A","Plano"]]
+        self.assertEqual(carton_groups(names,paths), {"双片接围框 A":[1,2],"双片接围框 B":[3,4]})
+        self.assertEqual(carton_row("双片接围框 A",[1,2],names,list(panels())[:2])["part_type"],"sleeve")
 
     def test_reordered_native_flat_pairs_same_name_flaps_by_hinge_and_end(self):
         tab, wall, lower, upper = panels()

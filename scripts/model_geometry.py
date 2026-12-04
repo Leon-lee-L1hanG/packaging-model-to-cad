@@ -415,6 +415,17 @@ def draw_part(drawing, spec, selected, layers, job_dir=None, carton_family=None)
         raise ValueError("半页箱本体须使用已核对的原生平展 native_carton 或同版刀图；仅有成型体时可选 views。")
     if method=="native_carton":
         return draw_native_carton(drawing,spec,selected,layers,job_dir,carton_family)
+    if spec.get("representative_rigid_match"):
+        if (category!="epe" or method not in ("profile","views") or not spec.get("group_basis")
+                or spec.get("representative_rotations_z_deg") is not None):
+            raise ValueError("珍珠棉刚体归并须提供归并依据，使用轮廓或三视图。")
+        from native_carton import rigid_match
+        residuals=[0.] + [rigid_match(body,other) for other in selected[1:]]
+        representative=dict(spec)
+        del representative["representative_rigid_match"]
+        result=draw_part(drawing,representative,[body],layers,job_dir,carton_family)
+        result.update(representative_rigid_match=True,instance_residuals_mm3=residuals)
+        return result
     rotations=spec.get("representative_rotations_z_deg")
     if rotations is not None and method not in ("views","section"):
         raise ValueError("代表件旋转归并仅用于 views 或 section。")
@@ -627,6 +638,15 @@ def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
             warnings.append("该图描述组件/零件的成型几何；刀路、分层加工和粘合应另行核对。")
         if quantity!=default_count and not quantity_basis:
             warnings.append(f"填报数量 {quantity} 与选中实体按模板计数 {default_count} 不同，请复核每套用量。")
+        holds = spec.get("machine_hold_reasons", [])
+        if not isinstance(holds,list) or any(not isinstance(h,str) or not h.strip() for h in holds):
+            raise ValueError(f"{pid}: machine_hold_reasons 须是待核加工事项的文字数组。")
+        # Earlier review jobs only recorded a measured interference in the part notes.
+        notes = spec.get("notes") or []
+        notes = notes.splitlines() if isinstance(notes,str) else notes
+        legacy_holds = [line for line in notes if isinstance(line,str) and "装配让位尺寸待核" in line]
+        if holds or legacy_holds:
+            info["machine_hold_reasons"] = list(dict.fromkeys([*holds,*legacy_holds]))
         info.update(id=pid,kind=method,method=method,layer_prefix=prefix,layers=layers,
                     part_category=category,selection_basis=basis,
                     source_solids=indices,solid=indices[0],name=spec.get("name",pid),

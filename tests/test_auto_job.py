@@ -16,7 +16,7 @@ from auto_job import auto_draw
 class FromAttachmentTest(TestCase):
     def test_native_roles_cutouts_and_blank_material_without_a_job(self):
         scene = cq.Assembly(name="transport")
-        product = cq.Assembly(name="被包装产品")
+        product = cq.Assembly(name="产品组件")
         block = cq.Solid.makeBox(28, 20, 15)
         product.add(block, name="泡棉护垫")
         scene.add(product)
@@ -56,3 +56,51 @@ class FromAttachmentTest(TestCase):
             self.assertIsNone(result["drawing"])
             self.assertTrue(Path(result["job"]).is_file())
             self.assertFalse((work/"a.dxf").exists())
+
+    def test_unnamed_divider_requires_full_shape_and_shared_locator(self):
+        def divider(notch):
+            board = cq.Solid.makeBox(40,4,30)
+            return board.cut(cq.Solid.makeBox(4,8,10,cq.Vector(notch,-2,22)))
+        scene = cq.Assembly(name="shipping")
+        board = divider(7)
+        scene.add(board, name="divider")
+        scene.add(divider(7).translate((0,20,0)), name="Part1")
+        scene.add(divider(12).translate((0,40,0)), name="Part2")
+        scene.add(divider(7).translate((120,0,0)), name="Part3")
+        scene.add(cq.Solid.makeBox(4,100,30,cq.Vector(-4,0,0)), name="liner")
+        product = cq.Assembly(name="product components")
+        product.add(divider(7).translate((0,60,0)),name="Part4")
+        scene.add(product)
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            step = work/"assembly.step"
+            exportAssembly(scene,str(step))
+            result = auto_draw(Namespace(source=step,output=work/"drawing.dxf",flat=None,acad=None,oda=None))
+            report = json.loads(Path(result["report"]).read_bytes())["geometry"]
+            self.assertEqual({p["name"]:p["quantity"] for p in report["parts"]},{"divider":2,"liner":1})
+            excluded = {e["reason"]:len(e["source_solids"]) for e in report["excluded_parts"]}
+            self.assertEqual(excluded,{"unknown":2,"product":1})
+
+    def test_rotated_foam_instances_keep_holes_and_distinct_tooling(self):
+        def foam(hole_x):
+            return (cq.Workplane("XY").rect(86,47).moveTo(hole_x,7).circle(3).extrude(14).val())
+        scene = cq.Assembly(name="transport")
+        scene.add(foam(17),name="EPE_A")
+        scene.add(foam(17).rotate((0,0,0),(1,2,3),27).translate((0,110,0)),name="EPE_B")
+        scene.add(foam(12).translate((0,220,0)),name="EPE_C")
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            step = work/"foam.step"
+            exportAssembly(scene,str(step))
+            # XCAF leaf definitions can share a product name in an engineering assembly.
+            data=step.read_bytes()
+            for label in (b"EPE_A",b"EPE_B",b"EPE_C"):
+                self.assertIn(label,data)
+                data=data.replace(label,b"EPE")
+            step.write_bytes(data)
+            result=auto_draw(Namespace(source=step,output=work/"foam.dxf",flat=None,acad=None,oda=None))
+            parts=json.loads(Path(result["report"]).read_bytes())["geometry"]["parts"]
+            self.assertEqual(sorted(p["quantity"] for p in parts),[1,2])
+            self.assertTrue(all(p["holes"]==1 and len(p["views"])==4 for p in parts))
+            group=next(p for p in parts if p["quantity"]==2)
+            self.assertEqual(len(group["instance_residuals_mm3"]),2)

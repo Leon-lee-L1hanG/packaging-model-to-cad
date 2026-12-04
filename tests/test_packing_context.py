@@ -61,3 +61,13 @@ class LayerIdentityTest(unittest.TestCase):
         result=self.classify()
         self.assertEqual(set(result["inserts"]),{5,6})
         self.assertEqual(result["inserts"][6]["name"],"右侧外层衬板")
+
+    def test_oblique_assemblies_keep_spacers_and_hardware_depth(self):
+        original = self.shapes
+        for axis, angle in [((0,0,1),17), ((1,2,3),27)]:
+            with self.subTest(axis=axis,angle=angle):
+                self.shapes=[s.rotate((0,0,0),axis,angle).translate((37,-89,22)) for s in original]
+                result=self.classify()
+                self.assertEqual(set(result["inserts"]),{5,6})
+                self.assertEqual(set(result["unresolved"]),{7})
+                self.assertIn("3 mm",result["notes"][4][0])

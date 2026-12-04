@@ -1,5 +1,6 @@
 """Identify complete FEFCO state branches and prepare geometry-backed carton review rows."""
 from collections import Counter, defaultdict
+from bisect import bisect_right
 from itertools import combinations
 from pathlib import Path
 import re
@@ -7,11 +8,10 @@ import re
 import cadquery as cq
 from cadquery.occ_impl.exporters.dxf import DxfDocument
 
-from native_carton import TOL, draw_native_carton
+from native_carton import FEFCO, SLEEVE, TOL, draw_native_carton
 from step_inventory import digest, read_solids
 
 
-_FAMILY = re.compile(r"\bfefco[ -]*(\d{4})\b", re.I)
 _SEAM = re.compile(r"\b(?:glue|joint|stitch(?:ing)?)\s*[- ]?(?:flap|tab)\b|粘[口舌边]|接舌|钉[条舌]", re.I)
 _CLOSED = {"closed", "cerrado", "成型", "闭合"}
 _FLAT = {"plano", "flat", "unfolded", "平展"}
@@ -22,7 +22,7 @@ def _state_groups(paths, states):
     for index, alternatives in paths.items():
         for path in alternatives:
             for pos, node in enumerate(path[:-1]):
-                if _FAMILY.search(node) and path[pos+1].casefold() in states:
+                if (FEFCO.search(node) or SLEEVE.search(node)) and path[pos+1].casefold() in states:
                     branches[tuple(path[:pos+1])].add(index)
     families = Counter(branch[-1].casefold() for branch in branches)
     membership = Counter(i for members in branches.values() for i in members)
@@ -113,16 +113,36 @@ def _dimensions(space):
         left = min(cuts,key=lambda p:(p.x,p.y))
         if abs(left.x)<TOL:
             dim("x",left,uprights[0],2)
-        for a,b in zip(uprights,uprights[1:]):
+        right = max(cuts,key=lambda p:(p.x,-p.y))
+        for a,b in zip(uprights,[*uprights[1:],right]):
             dim("x",a,b,1)
-    if across:
-        right = max(b.x for _,b in across)
-        outer = sorted(((a,b) for a,b in across if abs(b.x-right)<TOL),key=lambda pair:pair[1].y)
-        low,high = outer[0],outer[-1]
-        flap_tips = [p for p in cuts if low[0].x-TOL<=p.x<=low[1].x+TOL and p.y<low[1].y-TOL]
-        if flap_tips:
-            dim("y",min(flap_tips,key=lambda p:(round(p.y,5),-p.x)),low[1],1)
-        dim("y",low[1],high[1],2)
+    # Each wall can have different crease positions, even when opposite walls
+    # have the same length. Group its two flap hinges between the wall creases.
+    divisions = [p.x for p in uprights]
+    walls = defaultdict(list)
+    for a,b in across:
+        walls[bisect_right(divisions,(a.x+b.x)/2)].append((a,b))
+    seen = set()
+    def vertical(role, a, b, row):
+        length = round(abs(a.y-b.y), 4)
+        if (role,length) not in seen:
+            dim("y",a,b,row)
+            seen.add((role,length))
+    for column in sorted(walls,reverse=True):
+        hinges = sorted(walls[column],key=lambda pair:pair[1].y)
+        if len(hinges)!=2:
+            continue
+        low, high = hinges
+        for sign,(a,b) in ((-1,low),(1,high)):
+            # A hinge may stop short of both flap corners. Use the full wall
+            # interval, excluding the knife line shared with an adjacent wall.
+            x0 = divisions[column-1] if column else float("-inf")
+            x1 = divisions[column] if column<len(divisions) else float("inf")
+            tips = [p for p in cuts if x0+TOL<p.x<x1-TOL and sign*(p.y-b.y)>TOL]
+            if tips:
+                tip = max(tips,key=lambda p:(round(sign*p.y,5),p.x))
+                vertical("flap",tip,b,1)
+        vertical("wall",low[1],high[1],2)
     return result
 
 
@@ -131,9 +151,9 @@ def carton_row(family, indices, names, formed_shapes, flat_path=None):
     def as_solid(shape):
         return shape if isinstance(shape,cq.Shape) else cq.Solid(shape)
     shaped = {i: as_solid(formed_shapes[i] if isinstance(formed_shapes,dict) else formed_shapes[i-1]) for i in indices}
-    code = _FAMILY.search(family).group(1)
-    row = dict(id=f"BOX-{indices[0]}", role="packaging", name=f"外箱（FEFCO {code}）",
-               part_category="carton", part_type="box", method="views", solid_indices=list(indices),
+    code = FEFCO.search(family)
+    row = dict(id=f"BOX-{indices[0]}", role="packaging", name=f"外箱（FEFCO {code.group(1)}）" if code else family,
+               part_category="carton", part_type="box" if code else "sleeve", method="views", solid_indices=list(indices),
                quantity=1, selection_basis=f"原生装配 {family} 的完整成型子树。")
     flute = re.search(r"\b([abcef]{1,3})[ -]+flute\b",family,re.I)
     if flute:

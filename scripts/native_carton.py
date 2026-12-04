@@ -12,6 +12,8 @@ from step_inventory import digest, read_solids
 
 
 TOL = 1e-5  # mm
+FEFCO = re.compile(r"\bfefco[ -]*(\d{4})\b",re.I)
+SLEEVE = re.compile(r"围框|圍框|\b(?:corrugated|carton) sleeve\b",re.I)
 
 
 def named_carton_body(name):
@@ -32,14 +34,14 @@ def check_tree_selection(spec, paths, states, expected_family=None):
     for i, alternatives in paths.items():
         for path in alternatives:
             for k,ancestor in enumerate(path[:-1]):
-                if (re.search(r"\bfefco[ -]*\d{4}\b",ancestor,re.I) and path[k+1].casefold() in
+                if ((FEFCO.search(ancestor) or SLEEVE.search(ancestor)) and path[k+1].casefold() in
                         {"closed","cerrado","成型","闭合","plano","flat","unfolded","平展","opened","abierto"}):
                     branches[tuple(path[:k+2])].add(i)
     matched=[(branch,parts) for branch,parts in branches.items() if indices & parts]
     if not matched and expected_family is None:
         return None
     if len(matched)!=1 or matched[0][1]!=indices:
-        raise ValueError("整箱须选择同一个有效 FEFCO 状态子树的全部板件；单独生产的板件请按该板的实际品名出图。")
+        raise ValueError("须选择同一箱体或围框状态子树内的全部板件；单独生产的板件请按实际品名出图。")
     branch,_=matched[0]
     family=branch[-2].casefold()
     if method=="native_carton" and (branch[-1].casefold() not in states or (expected_family and expected_family!=family)):
