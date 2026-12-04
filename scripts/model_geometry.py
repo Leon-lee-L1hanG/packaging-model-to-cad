@@ -2,7 +2,6 @@
 
 import argparse
 from collections import defaultdict
-import hashlib
 import json
 import math
 import os
@@ -15,10 +14,8 @@ import ezdxf
 from OCP.BRepLib import BRepLib
 from OCP.HLRAlgo import HLRAlgo_Projector
 from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
-from OCP.IFSelect import IFSelect_RetDone
-from OCP.STEPControl import STEPControl_Reader
-from OCP.TColStd import TColStd_SequenceOfAsciiString
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+from step_inventory import digest, inventory, read_solids
 from part_categories import part_category
 from pallet_bom import make_pallet_bom
 
@@ -375,57 +372,7 @@ def draw_views(drawing, shape, layers, section=None, *, isometric=False, profile
 
 
 def load_step(path, reference_shapes=None):
-    reader=STEPControl_Reader()
-    if reader.ReadFile(str(path))!=IFSelect_RetDone:
-        raise ValueError("STEP 无法读取。")
-    length,angle,solid_angle=(TColStd_SequenceOfAsciiString() for _ in range(3))
-    reader.FileUnits(length,angle,solid_angle)
-    if not length.Length():
-        raise ValueError("STEP 未声明长度单位；请在原 CAD 中检查单位并重新导出。")
-    reader.SetSystemLengthUnit(1.0)  # millimetres
-    count=reader.NbRootsForTransfer()
-    if not count or reader.TransferRoots()!=count or not reader.NbShapes():
-        raise ValueError("STEP 存在不能完整转入的根节点。")
-    root=cq.Shape.cast(reader.OneShape())
-    def check_shape(shape):
-        typ=shape.ShapeType()
-        if typ in ("Compound","CompSolid"):
-            for child in shape:
-                check_shape(child)
-        elif typ!="Solid":
-            if reference_shapes is None:
-                raise ValueError(f"STEP 含独立的 {typ}；请先 inspect 并核对独立参考几何。")
-            b=shape.BoundingBox()
-            reference_shapes.append({"reference_index":len(reference_shapes)+1,"topology":typ,
-                                     "bbox_mm":[b.xmin,b.ymin,b.zmin,b.xmax,b.ymax,b.zmax]})
-    check_shape(root)
-    solids=root.Solids()
-    if not solids:
-        raise ValueError("STEP 没有三维实体。")
-    return solids
-
-
-def digest(path):
-    with path.open("rb") as stream:
-        h=hashlib.sha256()
-        for block in iter(lambda:stream.read(1024*1024),b""):
-            h.update(block)
-    return h.hexdigest()
-
-
-def inventory(step_path):
-    step=Path(step_path)
-    references=[]
-    solids=load_step(step,references)
-    entries=[]
-    for i,s in enumerate(solids,1):
-        b=s.BoundingBox()
-        entries.append({"solid_index":i,"bbox_mm":[b.xmin,b.ymin,b.zmin,b.xmax,b.ymax,b.zmax],
-                        "volume_mm3":s.Volume(),"valid":s.isValid()})
-    result={"step_sha256":digest(step),"units":"mm","solids":entries}
-    if references:
-        result["reference_shapes"]=references
-    return result
+    return [cq.Solid(shape) for shape in read_solids(path, reference_shapes)]
 
 
 def draw_part(drawing, spec, selected, layers):
@@ -514,6 +461,12 @@ def prepare_geometry(step_path, job, out_dxf):
     All dimensions and section coordinates are in mm. Explicit root-level
     step_sha256 (optional) binds the reviewed selection to the model revision.
     """
+    report, _ = prepare_geometry_with_readback(step_path, job, out_dxf)
+    return report
+
+
+def prepare_geometry_with_readback(step_path, job, out_dxf):
+    """Return the generated-part report and its audited disk readback."""
     step, target=Path(step_path),Path(out_dxf)
     if target.suffix.lower()!=".dxf" or step.resolve()==target.resolve():
         raise ValueError("输出必须是独立的 DXF 文件。")
@@ -648,7 +601,7 @@ def prepare_geometry(step_path, job, out_dxf):
             result["assembly_reference_solids"]=sorted(overview_solids)
     if references:
         result["excluded_reference_shapes"]=[{**r,"reason":exclusions[str(r["reference_index"])]} for r in references]
-    return result
+    return result, check
 
 
 def main():

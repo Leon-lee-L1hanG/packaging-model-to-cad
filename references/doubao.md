@@ -1,29 +1,21 @@
-# 在豆包对话中发送 CAXA，领取 CAD
+# 在豆包工作发送 STEP，领取 DXF
 
-## 给同事的两句话
+## 安装和使用
 
-在豆包「工作」开启任务。首次在对话中发送这句，等待该账号的技能安装结果。
+在豆包「工作」任务中先发这句话。已装旧版时同样使用豆包专用 ZIP 更新。
 
-> 请从 https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip 下载并安装 packaging-model-to-cad 技能。安装好后等我发 CAXA 模型。
+> 请从 https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip 下载或更新 packaging-model-to-cad 技能。装好后等我发 STEP 模型。
 
-在同一对话附上真实的 `.ics` 文件，再发这句。可以一并写明只画哪些件、材料及数量。
+随后在同一任务附上 `.step` 或 `.stp` 模型。示例指令如下。
 
-> 用我刚发的 CAXA 模型生成包装打样 DWG，把可下载的 CAD 文件发回这条对话。如果影响下料的信息不足，请直接在这里问我。
+> 用刚上传的 STEP 模型生成包装打样图，把可下载的 DXF 发回这条对话。
 
-豆包官方说明可在工作任务中上传文件、使用自定义技能和下载生成的成果。不同账号及任务模式可用的工具以当前客户端为准。安装成功应以账号可调用该技能为准，交付成功应以能点击领取并用 CAD 打开本次结果为准。[技能管理](https://www.doubao.com/work/docs/zh-cn/articles/081010973544-skills) · [工作任务说明](https://www.doubao.com/work/docs/zh-cn/articles/047323472965-work-task-mode) · [成果下载](https://www.doubao.com/work/docs/zh-cn/articles/805094220666-faqs)
+也可以写明只画哪些分件、每套数量、材料和已知加工条件。手机或电脑都通过工作任务上传附件并下载成果，实际计算在该任务的执行环境内完成。[技能管理](https://www.doubao.com/work/docs/zh-cn/articles/081010973544-skills) · [工作任务说明](https://www.doubao.com/work/docs/zh-cn/articles/047323472965-work-task-mode) · [成果下载](https://www.doubao.com/work/docs/zh-cn/articles/805094220666-faqs)
 
-## 执行环境
+## 执行流程
 
-| 使用位置 | 原生 ICS 在哪里读取 |
-| --- | --- |
-| 已装 CAXA 3D 的 Windows 电脑 | 在豆包工作选择「本地电脑」，允许当前任务访问模型、技能和成果目录。该电脑需有可用的 Python 出图环境，生成 DWG 另需 AutoCAD Core Console 或 ODA File Converter。 |
-| 使用手机，已在豆包工作连接自己的 CAD 电脑 | 选择连接到该电脑的任务，电脑和豆包工作须在线；由授权的 Windows 环境实际读模型、出图。跨端附件和成果能否完整同步应在自己的账号试收一次。 |
-| 网页、独立手机或未安装 CAXA 的电脑，只使用豆包云电脑 | 文件可以作为附件提交。当前公开技能读取原生 ICS 需要已授权的原生转换环境；单独安装这个 ZIP 无法给云电脑提供 CAXA 许可证或原生读取服务。 |
+1. 用宿主附件工具取得本次真实文件。使用可运行随包依赖的 Python 3.11 或以上环境，按 `requirements.txt` 安装缺少的 CAD 库。依赖已就绪时直接复用。读取及出图均使用同一个 STEP。
+2. 在技能目录执行 `python scripts/draw.py inspect "<收到的模型.step>"`。对照对话、模型与测得的实体清单，由 Agent 在任务内准备 `job.json`，写入本次 `step_sha256`。已有同一附件的已核作业单可直接复用。只有选件或下料方式存在实际歧义时才向用户补问。[作业单字段](job.md) · [制图规则](drawing-conventions.md)
+3. 执行 `python scripts/doubao_step.py "<收到的模型.step>" "<本单job.json>" "<成果目录>"`。命令用附件原名生成 `模型名_打样图.dxf`。将结果中 `drawing` 指向的文件通过豆包的成果交付工具附回任务；若该界面以 ZIP 回传，则在 ZIP 中装入实际 DXF 并说明其文件名。可下载卡片就绪后再报告完成。
 
-## 验收自己的附件
-
-选一件已有工程师参考图的模型，附在对话中，并指定本次要画的件。下面是本版独立测试用的四实体原创样件所用的指令，测试者可以换成自己模型的件名、材料和数量。
-
-> 请读取附件，只画第 4 个实体的带孔挡板，用 3 mm 测试板材，数量 1 件，按轮廓出一份新的打样 DWG，直接把文件发给我。
-
-这份原创样件的本地转换结果是一张 50 × 32 mm 挡板图，带通孔和半圆缺口，右下角为第1页、共1页，共 7 个原生尺寸。对自己的模型，打开对话返回的文件，测量一个总尺寸和一个内部孔槽，对照自己的参考图核实。
+若任务无法读取原始附件、安装所缺依赖或附回文件，告知用户具体受限的步骤。验收时打开下载的 DXF，抽查一个外形尺寸和一个孔槽或折位，并确认所画分件、图幅数与本次模型相符。

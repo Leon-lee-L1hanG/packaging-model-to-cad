@@ -20,30 +20,46 @@ def _fit(rect, width, height):
     return min((x1-x0-2)/max(width,1.e-6), (y1-y0-2)/max(height,1.e-6))
 
 
-def content_layout(width, height, nw, nh, table):
+def content_layout(width, height, nw, nh, table, *, frame_factor=1., table_size=None):
     """Paper-mm rectangles for one part, its note, and the pallet table above the title."""
     table_box = None
     table_scale = 1.
-    side_right = 283.-nw-6.
-    low_note_top = 14.+nh
-    above_bottom = max(44.,low_note_top+5.)
+    # One annotation unit is a paper millimetre on a print layout. In model
+    # space the title and parts list can keep a shared size inside a bigger frame.
+    left = 10.*frame_factor + 4.
+    right = 287.*frame_factor - 4.
+    top = 200.*frame_factor - 4.
+    title_top = 10.*frame_factor + 30.
+    side_right = right-nw-6.
+    low_note_top = left+nh
+    above_bottom = max(title_top+4.,low_note_top+5.)
     candidates = []
     if table is not None:
         from pallet_bom import bom_size
-        w,h = bom_size(table)
+        w,h = table_size or bom_size(table)
         table_scale = min(1., 140./w, 156./h)
-        left,top = 287.-w*table_scale, 40.+h*table_scale
-        table_box = (left,40.,287.,top)
-        above_bottom = max(above_bottom,top+5.)
-        if nh+top+5.<=196.:
-            candidates.append(((14.,44.,min(side_right,left-5.),196.), (283.-nw,196.)))
-            candidates.append(((14.,top+5.,side_right,196.), (283.-nw,196.)))
-        candidates.append(((14.,max(44.,low_note_top+5.),left-5.,196.), (14.,low_note_top)))
+        table_right = 287.*frame_factor
+        table_left,table_top = table_right-w*table_scale, title_top+h*table_scale
+        table_box = (table_left,title_top,table_right,table_top)
+        above_bottom = max(above_bottom,table_top+5.)
+        if nh+table_top+5.<=top:
+            candidates.append(((left,title_top+4.,min(side_right,table_left-5.),top), (right-nw,top)))
+            candidates.append(((left,table_top+5.,side_right,top), (right-nw,top)))
+        candidates.append(((left,max(title_top+4.,low_note_top+5.),table_left-5.,top), (left,low_note_top)))
     else:
-        candidates.append(((14.,44.,side_right,196.), (283.-nw,196.)))
-    candidates.append(((14.,above_bottom,283.,196.), (14.,low_note_top)))
+        candidates.append(((left,title_top+4.,side_right,top), (right-nw,top)))
+    candidates.append(((left,above_bottom,right,top), (left,low_note_top)))
     rect, note_anchor = max(candidates,key=lambda candidate:_fit(candidate[0],width,height))
     return rect,note_anchor,table_box,table_scale
+
+
+def is_frame_border(entity, title):
+    """The eight inner/outer border lines extend past the title rectangle."""
+    if entity.dxftype()!="LINE" or entity.dxf.layer!="FRAME":
+        return False
+    l,b,r,t = title
+    return any(not(l-1e-5<=p.x<=r+1e-5 and b-1e-5<=p.y<=t+1e-5)
+               for p in (entity.dxf.start,entity.dxf.end))
 
 
 def add_sheet_layouts(doc, sheets, *, previous_layouts=()):
@@ -75,10 +91,14 @@ def add_sheet_layouts(doc, sheets, *, previous_layouts=()):
         paper.page_setup(size=(297,210), scale=(1,1), name="ISO_full_bleed_A4")
         x0, y0, x1, y1 = sheet["frame_mm"]
         frame_matrix = Matrix44.chain(Matrix44.translate(-x0,-y0,0), Matrix44.scale(297/(x1-x0)))
+        title = sheet["title_mm"]
+        title_scale = (title[2]-title[0])/140.
+        title_matrix = Matrix44.chain(Matrix44.translate(-title[2],-title[1],0),
+                                      Matrix44.scale(1./title_scale),Matrix44.translate(287,10,0))
         for entity in frames:
             middle = bbox.extents([entity], cache=cache).center
             if x0-1.e-5<=middle.x<=x1+1.e-5 and y0-1.e-5<=middle.y<=y1+1.e-5:
-                _mapped_copy(paper,entity,frame_matrix)
+                _mapped_copy(paper,entity,frame_matrix if is_frame_border(entity,title) else title_matrix)
 
         # Use the same text, explicit wrapping and style as the editable model note.
         source_note = doc.entitydb[sheet["note_block"]["handle"]]
@@ -99,7 +119,7 @@ def add_sheet_layouts(doc, sheets, *, previous_layouts=()):
         rect,(nx,ny),table_box,table_scale = content_layout(width,height,nw,nh,table)
         if table_box is not None:
             from pallet_bom import draw_bom
-            draw_bom(paper,table,table_box[:2],table_scale)
+            draw_bom(paper,table,table_box[:2],table_scale,bordered_by_frame=True)
         note.translate(nx-text_box.extmin.x, ny-text_box.extmax.y, 0)
 
         zoom = _fit(rect,width,height)

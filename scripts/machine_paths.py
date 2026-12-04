@@ -303,11 +303,11 @@ def _export_part(source, model_groups, part, sheet, destination):
 
 
 def export_machine_paths(drawing_dxf, geometry_report, drawing_report, new_output_dir, model_dxf):
-    """Export a fresh directory of 1:1 part profiles; inputs are from this build."""
+    """Export 1:1 part profiles from saved DXF paths or their readback documents."""
     target = Path(new_output_dir)
     if target.exists() or target.is_symlink():
         raise FileExistsError(target)
-    doc = ezdxf.readfile(drawing_dxf)
+    doc = drawing_dxf if isinstance(drawing_dxf, ezdxf.document.Drawing) else ezdxf.readfile(drawing_dxf)
     audit = doc.audit()
     if doc.units != 4 or audit.errors or audit.fixes or not math.isclose(doc.header["$LTSCALE"],1.):
         raise ValueError("源工程图需为本次生成的毫米图，且通过审计、全局线型比例为 1。")
@@ -318,7 +318,7 @@ def export_machine_paths(drawing_dxf, geometry_report, drawing_report, new_outpu
             or len({p["layer_prefix"] for p in parts})!=len(parts)):
         raise ValueError("分件清单与工程图不匹配。")
     groups = doc.modelspace().groupby(dxfattrib="layer")
-    model = ezdxf.readfile(model_dxf)
+    model = model_dxf if isinstance(model_dxf, ezdxf.document.Drawing) else ezdxf.readfile(model_dxf)
     model_audit = model.audit()
     if model.units != 4 or model_audit.errors or model_audit.fixes:
         raise ValueError("模型原始加工几何的单位或结构不符。")

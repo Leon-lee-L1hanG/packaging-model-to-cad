@@ -8,13 +8,13 @@
 
 在 CAD 中打开“模型”，即可并排查看各件图框的实际大小，按 1:1 毫米检查刀线、压痕和原生尺寸。查看或打印单页时，选择底部的“图纸01”“图纸02”等 A4 横向布局。纸面上的题签沿用统一模板，每个视口按对应分件调整显示比例。
 
-在豆包「工作」的新任务中发下面这句话，安装后在同一对话附上自己的 CAXA 3D `.ics`。把品名、材料等已知要求一并发给豆包即可。
+在豆包「工作」的新任务中发送以下安装指令，随后在同一对话附上包装模型的 `.step` 或 `.stp` 文件。可以同时说明已知材料、数量和工艺。
 
-> 请从 https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip 下载并安装 packaging-model-to-cad 技能。安装好后等我发 CAXA 模型。
+> 请从 https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip 下载或更新 packaging-model-to-cad 技能。装好后等我发 STEP 模型。
 
-> 用这个附件里的包装件生成打样 DWG，把可下载的 CAD 文件发回这条对话。
+> 用刚上传的 STEP 模型生成包装打样图，把可下载的 DXF 发回这条对话。
 
-在已授权的 Windows 本地电脑上，技能可以用 CAXA 3D 读取 ICS，再用 AutoCAD 或 ODA 写 DWG。手机可通过豆包工作连接自己已配对、运行着这些软件的电脑。纯云端任务需要有能读取原生 ICS 的转换引擎；公开包未提供托管转换服务。豆包账号的安装、原文件访问、实际文件回传能力和一次样件的核对方法见[豆包操作说明](references/doubao.md)。
+手机或电脑都在豆包工作对话中提交 STEP、领取 DXF。计算由该任务能调用的 Python 环境完成，正常流程只需安装随包的 CAD 几何依赖。具体用法和附件验收见[豆包操作说明](references/doubao.md)。
 
 下载[最新技能 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad.zip) 后解压，或执行下面的命令。支持目录式技能的 Agent 可把仓库根目录作为名为 `packaging-model-to-cad` 的技能安装。例如在 Codex 中复制到个人技能目录下的同名子目录。使用其他可运行本地命令的 Agent 时，将整个文件夹提供给它，并让它先读根目录的 [SKILL.md](SKILL.md)。
 

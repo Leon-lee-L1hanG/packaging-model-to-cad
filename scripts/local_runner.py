@@ -47,7 +47,7 @@ def runtime():
 
 def prepare(source, target):
     """Publish the chat brief and, for a CAXA scene, its reusable STEP together."""
-    from model_geometry import inventory
+    from step_inventory import inventory
 
     source, target = Path(source).resolve(), Path(target).resolve()
     require_new(target)

@@ -8,7 +8,7 @@ from ezdxf import bbox
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from draft_sheets import draw_frame
 from part_categories import part_category
-from sheet_frames import reframe_sheets
+from sheet_frames import MAX_FRAME_RATIO, reframe_sheets
 
 
 def old_drawing():
@@ -124,6 +124,62 @@ class RowLayouts(unittest.TestCase):
             text, = layout.query('TEXT[layer=="INFO"]')
             height = 2.5 if s["part_category"]!="carton" else .8*s["paper_layout"]["paper_per_model_mm"]
             self.assertAlmostEqual(text.dxf.height, height)
+
+    def test_keep_mixed_frames_coordinated_without_scaling_model_geometry(self):
+        doc,initial = old_drawing()
+        # Model a large view sheet originally drafted at 10:1 model/paper
+        # annotation scale. Move the other sheets clear of the larger border.
+        from ezdxf.math import Matrix44
+        model = doc.modelspace()
+        for i in reversed(range(len(initial))):
+            s = initial[i]
+            old_x = s["frame_mm"][0]
+            factor = 10. if s["id"]=="pallet" else 1.
+            x = i*4000.
+            transform = Matrix44.chain(Matrix44.translate(-old_x,0,0),Matrix44.scale(factor),
+                                       Matrix44.translate(x,0,0))
+            for e in model:
+                if old_x-1e-6<=bbox.extents([e]).center.x<=old_x+297.+1e-6:
+                    e.transform(transform)
+            s["frame_mm"] = [x,0,x+297.*factor,210.*factor]
+            l,b,r,t = s["title_mm"]
+            s["title_mm"] = [x+(l-old_x)*factor,b*factor,x+(r-old_x)*factor,t*factor]
+            s["dimension_text_height_mm"]*=factor
+            s["translation_mm"]=[x,0]
+        sheets = reframe_sheets(doc,initial)
+        widths=[s["frame_mm"][2]-s["frame_mm"][0] for s in sheets]
+        self.assertGreater(max(widths),min(widths))
+        self.assertLessEqual(max(widths)/min(widths),MAX_FRAME_RATIO+1e-6)
+        self.assertEqual(len({round(s["title_mm"][2]-s["title_mm"][0],4) for s in sheets}),1)
+        for number,s in enumerate(sheets,1):
+            scale=10. if s["id"]=="pallet" else 1.
+            line,=model.query(f'LINE[layer=="{s["id"]}_VIEW"]')
+            self.assertAlmostEqual(line.dxf.end.x-line.dxf.start.x,80*scale)
+            page=doc.layouts.get(s["paper_layout"]["name"])
+            self.assertEqual(sorted(e.plain_text() for e in page.query('MTEXT[layer=="TITLE_VALUES"]')),
+                             sorted([str(number),"4"]))
+            for e in page.query('MTEXT[layer=="TITLE_VALUES"]'):
+                self.assertAlmostEqual(e.dxf.insert.x,278.3)
+            if s["id"]=="pallet":
+                self.assertAlmostEqual(s["title_mm"][3],s["bom_bounds_mm"][1])
+                self.assertAlmostEqual(s["title_mm"][2],s["bom_bounds_mm"][2])
+                for space in (model,page):
+                    table=bbox.extents(space.query('*[layer=="PALLET_BOM"]'))
+                    left,bottom=table.extmin.x,table.extmin.y
+                    right,top=table.extmax.x,table.extmax.y
+                    shared_edges=[[],[]]
+                    for e in space.query('LINE[layer=="PALLET_BOM" | layer=="FRAME"]'):
+                        a,b=e.dxf.start,e.dxf.end
+                        if abs(a.x-right)<1e-5 and abs(b.x-right)<1e-5 and min(a.y,b.y)<=bottom+1e-5 and max(a.y,b.y)>=top-1e-5:
+                            shared_edges[0].append(e.dxf.layer)
+                        if abs(a.y-bottom)<1e-5 and abs(b.y-bottom)<1e-5 and min(a.x,b.x)<=left+1e-5 and max(a.x,b.x)>=right-1e-5:
+                            shared_edges[1].append(e.dxf.layer)
+                    self.assertEqual(shared_edges,[["FRAME"],["FRAME"]])
+        repeated=reframe_sheets(doc,sheets)
+        for a,b in zip(sheets,repeated):
+            for key in ("frame_mm","title_mm","translation_mm"):
+                for first,second in zip(a[key],b[key]):
+                    self.assertAlmostEqual(first,second,places=4)
 
 
 if __name__ == "__main__":

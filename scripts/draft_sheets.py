@@ -701,9 +701,14 @@ def dimension_line_collisions(dims, geometry, height):
 
 
 def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
+    report, _ = draft_sheets_with_readback(ezdxf.readfile(geometry_dxf),geometry_report,job,out_dxf)
+    return report
+
+
+def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
+    """Draft from an opened geometry drawing and return the verified output document."""
     report, job = data(geometry_report),data(job)
     title_values = effective_title_values(job)
-    source = ezdxf.readfile(geometry_dxf)
     if source.units!=4 or str(report.get("units","mm")).lower()!="mm":
         raise ValueError("几何图和报告均须以毫米为单位。")
     doc = ezdxf.new("R2013")
@@ -797,6 +802,9 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         gaps=[v["view_gap"] for v in features if v.get("view_gap") is not None]
         height_cap=math.inf
         dimension_geometry=[e for e in drawn if e.dxf.layer!=names.get("ISO")]
+        # Geometry and note text stay fixed while trying different heights for labels.
+        outline_bounds=bbox.extents(drawn)
+        rows,note_width,note_height,note_extent=note_layout(sheet_notes(part,spec,method,ext))
         for attempt in range(12):
             if category in ("pallet","epe"):
                 for label, top in zip(view_labels,view_tops):
@@ -811,8 +819,8 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
                 warnings.append("存在尺寸文字重叠，需调整标注层级。")
             if line_conflicts:
                 warnings.append("有尺寸文字与图线相交，需复核标注位置。")
-            body=bbox.extents(drawn+view_labels+dims)
-            rows,note_width,note_height,note_extent=note_layout(sheet_notes(part,spec,method,ext))
+            body=bbox.extents(view_labels+dims)
+            body.extend(outline_bounds)
             # Paper margins are 14 mm; keep the figure above the title (top at
             # 40 mm) and a 7 mm corridor between the figure and its note.
             scale=max(body.size.x/(297-28-7-note_width), body.size.y/(196-47),30*h/210)
@@ -868,7 +876,7 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         if len(reopened.modelspace().query("DIMENSION"))!=expected:
             raise ValueError("原生尺寸回读数量不符。")
         os.replace(path,target)
-    return {"units":"mm","sheets":sheets,"production_release":False,"native_dimensions":expected}
+    return {"units":"mm","sheets":sheets,"production_release":False,"native_dimensions":expected}, reopened
 
 
 if __name__=="__main__":

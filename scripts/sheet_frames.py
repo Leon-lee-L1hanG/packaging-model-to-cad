@@ -1,14 +1,16 @@
 """Fit a model-space frame to each part without scaling the part geometry."""
 import math
+from statistics import median
 
 from ezdxf import bbox, zoom
 from ezdxf.math import Matrix44
 
-from sheet_layouts import FRAME_LAYERS, add_sheet_layouts, content_layout, _fit
+from sheet_layouts import FRAME_LAYERS, add_sheet_layouts, content_layout, is_frame_border, _fit
 from part_categories import category_from_note, part_category
 
 
 PAPER_W, PAPER_H = 297., 210.
+MAX_FRAME_RATIO = 1.65
 
 
 def _groups(doc, sheets):
@@ -36,6 +38,71 @@ def _paper_transform(old_x, old_y, new_x, new_y, old_scale, scale):
     return Matrix44.chain(Matrix44.translate(-old_x,-old_y,0),
                           Matrix44.scale(scale/old_scale),
                           Matrix44.translate(new_x,new_y,0))
+
+
+def _measure_sheet(s, entities, category, note):
+    x0,y0,x1,y1 = s["frame_mm"]
+    old_scale = (y1-y0)/PAPER_H
+    if old_scale<=0 or not math.isclose(x1-x0,PAPER_W*old_scale,abs_tol=1e-4):
+        raise ValueError("已有图框的比例须与横幅模板一致。")
+    frame = [e for e in entities if e.dxf.layer in FRAME_LAYERS]
+    figure = [e for e in entities if e.dxf.layer not in FRAME_LAYERS and
+              e.dxf.layer!="PALLET_BOM" and e is not note]
+    bounds = bbox.extents(figure)
+    if not bounds.has_data:
+        raise ValueError(f"{s['id']} 图幅缺少分件图形。")
+    table = s.get("pallet_bom")
+    table_size = None
+    if category=="pallet":
+        from pallet_bom import unresolved_bom, bom_size
+        if table is None:
+            table = unresolved_bom()
+        table_size = bom_size(table)
+    note_bounds = bbox.extents([note])
+    # Recover the physical lettering of either a first draft or a previously
+    # reflowed note. The outer frame can have a different model-space scale.
+    note_scale = note.dxf.char_height/s["note_block"]["paper_height_mm"]
+    nw,nh = note_bounds.size.x/note_scale,note_bounds.size.y/note_scale
+    note_fit = min(1.,129./max(nw,1.),(148. if table is not None else 176.)/max(nh,1.))
+    layout_args = (bounds.size.x,bounds.size.y,nw*note_fit,nh*note_fit,table)
+    rect,*_ = content_layout(*layout_args,table_size=table_size)
+    natural = max(s["dimension_text_height_mm"]/4.5, 1./_fit(rect,bounds.size.x,bounds.size.y))
+    return dict(frame=frame,figure=figure,bounds=bounds,old_scale=old_scale,table=table,
+                table_size=table_size,note_bounds=note_bounds,note_scale=note_scale,note_fit=note_fit,
+                layout_args=layout_args,natural=natural)
+
+
+def _balanced_scales(measures):
+    natural = [m["natural"] for m in measures]
+    smallest,largest = min(natural),max(natural)
+    if largest<=smallest*MAX_FRAME_RATIO:
+        return list(zip(natural,natural))
+    # Decouple the model legend from viewport magnification first: otherwise
+    # the biggest page scales up its legend and table along with its geometry.
+    annotation = math.sqrt(median(natural)*largest)
+    needed=[]
+    for m in measures:
+        w,h,nw,nh,table=m["layout_args"]
+        def fits(factor):
+            rect,*_ = content_layout(w,h,nw,nh,table,frame_factor=factor,table_size=m["table_size"])
+            return _fit(rect,w,h)*annotation>=1.
+        low,high=1.,max(1.,m["natural"]/annotation)
+        if not fits(low):
+            while not fits(high):
+                high*=2.
+            for _ in range(20):
+                mid=(low+high)*.5
+                if fits(mid):
+                    high=mid
+                else:
+                    low=mid
+        else:
+            high=low
+        needed.append(high*annotation)
+    biggest = max(needed)
+    floor = max(min(needed),biggest/MAX_FRAME_RATIO)
+    return [(max(required,floor+(biggest-floor)*(n-smallest)/(largest-smallest)),annotation)
+            for required,n in zip(needed,natural)]
 
 
 def reframe_sheets(doc, sheets, *, keep_ids=None, minimum_frame_mm=None):
@@ -85,28 +152,15 @@ def reframe_sheets(doc, sheets, *, keep_ids=None, minimum_frame_mm=None):
     upper_count = sum(page[0]!="epe" for page in pages)
     row_gap = math.inf
     x,previous_height = 0.,0.
-    for number,(category,s,note) in enumerate(pages,1):
+    measures = [_measure_sheet(s,groups[s["id"]],category,note) for category,s,note in pages]
+    scales = _balanced_scales(measures)
+    for number,((category,s,note),m,(scale,annotation)) in enumerate(zip(pages,measures,scales),1):
         key = s["id"]
         entities = groups[key]
         x0,y0,x1,y1 = s["frame_mm"]
-        old_scale = (y1-y0)/PAPER_H
-        if old_scale<=0 or not math.isclose(x1-x0,PAPER_W*old_scale,abs_tol=1e-4):
-            raise ValueError("已有图框的比例须与横幅模板一致。")
-        frame = [e for e in entities if e.dxf.layer in FRAME_LAYERS]
-        figure = [e for e in entities if e.dxf.layer not in FRAME_LAYERS and
-                  e.dxf.layer!="PALLET_BOM" and e is not note]
-        bounds = bbox.extents(figure)
-        if not bounds.has_data:
-            raise ValueError(f"{key} 图幅缺少分件图形。")
-        table = s.get("pallet_bom")
-        if category=="pallet" and table is None:
-            from pallet_bom import unresolved_bom
-            table = unresolved_bom()
-        note_bounds = bbox.extents([note])
-        nw,nh = note_bounds.size.x/old_scale,note_bounds.size.y/old_scale
-        note_fit = min(1.,129./max(nw,1.),(148. if table is not None else 176.)/max(nh,1.))
-        rect,note_anchor,bom_box,bom_scale = content_layout(bounds.size.x,bounds.size.y,nw*note_fit,nh*note_fit,table)
-        scale = max(s["dimension_text_height_mm"]/4.5, 1./_fit(rect,bounds.size.x,bounds.size.y))
+        bounds,figure,table=m["bounds"],m["figure"],m["table"]
+        rect,note_anchor,bom_box,bom_scale=content_layout(*m["layout_args"],frame_factor=scale/annotation,
+                                                          table_size=m["table_size"])
         row = 2 if upper_count and category=="epe" else 1
         column = number-upper_count if row==2 else number
         width,height = PAPER_W*scale,PAPER_H*scale
@@ -118,25 +172,29 @@ def reframe_sheets(doc, sheets, *, keep_ids=None, minimum_frame_mm=None):
             row_gap = min(row_gap,max(10.,.06*height))
         y = -height-row_gap if row==2 else 0.
         x0,y0 = s["frame_mm"][:2]
-        matrix = _paper_transform(x0,y0,x,y,old_scale,scale)
-        for entity in frame:
+        matrix = _paper_transform(x0,y0,x,y,m["old_scale"],scale)
+        title = s["title_mm"]
+        old_annotation=(title[2]-title[0])/140.
+        title_matrix=_paper_transform(title[2],title[1],x+287.*scale,y+10.*scale,old_annotation,annotation)
+        for entity in m["frame"]:
             if entity.dxftype()=="MTEXT" and entity.dxf.layer=="TITLE_VALUES":
                 p = entity.dxf.insert
-                u,v = (p.x-x0)/old_scale,(p.y-y0)/old_scale
+                u,v = 287.+(p.x-title[2])/old_annotation,10.+(p.y-title[1])/old_annotation
                 if abs(u-278.3)<1e-4:
                     if abs(v-19)<1e-4:
                         entity.text = str(len(pages))
                     elif abs(v-13)<1e-4:
                         entity.text = str(number)
-            entity.transform(matrix)
-        dx = x+(rect[0]+rect[2])*.5*scale - bounds.center.x
-        dy = y+(rect[1]+rect[3])*.5*scale - bounds.center.y
+            entity.transform(matrix if is_frame_border(entity,title) else title_matrix)
+        dx = x+(rect[0]+rect[2])*.5*annotation - bounds.center.x
+        dy = y+(rect[1]+rect[3])*.5*annotation - bounds.center.y
         shift = Matrix44.translate(dx,dy,0.)
         for entity in figure:
             entity.transform(shift)
+        note_bounds=m["note_bounds"]
         note.transform(Matrix44.chain(Matrix44.translate(-note_bounds.extmin.x,-note_bounds.extmax.y,0.),
-                                      Matrix44.scale(note_fit*scale/old_scale),
-                                      Matrix44.translate(x+note_anchor[0]*scale,y+note_anchor[1]*scale,0.)))
+                                      Matrix44.scale(m["note_fit"]*annotation/m["note_scale"]),
+                                      Matrix44.translate(x+note_anchor[0]*annotation,y+note_anchor[1]*annotation,0.)))
         for entity in entities:
             if entity.dxf.layer=="PALLET_BOM":
                 doc.modelspace().delete_entity(entity)
@@ -144,11 +202,10 @@ def reframe_sheets(doc, sheets, *, keep_ids=None, minimum_frame_mm=None):
         if table is not None:
             from pallet_bom import draw_bom
             left,bottom,right,top = bom_box
-            area = [x+left*scale,y+bottom*scale,x+right*scale,y+top*scale]
-            draw_bom(doc.modelspace(),table,area[:2],scale*bom_scale)
+            area = [x+left*annotation,y+bottom*annotation,x+right*annotation,y+top*annotation]
+            draw_bom(doc.modelspace(),table,area[:2],annotation*bom_scale,bordered_by_frame=True)
             bom_report = {"pallet_bom":table, "bom_bounds_mm":area}
-        title = s["title_mm"]
-        p,q = matrix.transform((title[0],title[1],0)),matrix.transform((title[2],title[3],0))
+        p,q = title_matrix.transform((title[0],title[1],0)),title_matrix.transform((title[2],title[3],0))
         tx,ty = s["translation_mm"]
         result.append({**s, **bom_report, "part_category":category, "row":row, "column":column,
                        "frame_mm":[x,y,x+width,y+height], "title_mm":[p.x,p.y,q.x,q.y],

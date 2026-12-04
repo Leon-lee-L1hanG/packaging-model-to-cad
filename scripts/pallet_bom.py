@@ -236,7 +236,7 @@ def bom_size(table):
     return sum(COLUMN_WIDTHS),sum(height for _,height in _rows(table))
 
 
-def draw_bom(layout,table,origin,scale=1):
+def draw_bom(layout,table,origin,scale=1,*,bordered_by_frame=False):
     """Draw the six-column table upwards from its bottom left, header first."""
     if BOM_LAYER not in layout.doc.layers:
         layout.doc.layers.new(BOM_LAYER,dxfattribs={"color":7,"linetype":"CONTINUOUS"})
@@ -251,9 +251,12 @@ def draw_bom(layout,table,origin,scale=1):
     for column in COLUMN_WIDTHS:
         line(x,0,x,height)
         x+=column
-    line(x,0,x,height)
     y=0.
-    line(0,0,width,0)
+    if not bordered_by_frame:
+        # A table above the title shares its bottom with the title's top
+        # and its right edge with the frame's inner border.
+        line(x,0,x,height)
+        line(0,0,width,0)
     for row_no,(cells,row_height) in enumerate(_rows(table)):
         x=0.
         for lines,column in zip(cells,COLUMN_WIDTHS):

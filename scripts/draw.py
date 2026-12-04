@@ -66,7 +66,7 @@ def _export_ics_inventory(source, target):
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     if not compiler.is_file():
         raise ValueError("未找到 64 位 .NET Framework 编译器。也可在 CAXA 中另存为 STEP。")
-    from model_geometry import digest, inventory
+    from step_inventory import digest, inventory
 
     original = digest(source)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -110,7 +110,7 @@ def prepare_attachment(source, work_dir):
         if suffix == ".ics":
             source_sha, counts = _export_ics_inventory(source, snapshot)
         else:
-            from model_geometry import digest, inventory
+            from step_inventory import digest, inventory
 
             shutil.copyfile(source, snapshot)
             counts = inventory(snapshot)
@@ -124,10 +124,9 @@ def prepare_attachment(source, work_dir):
 
 
 def build(args):
-    import ezdxf
-    from draft_sheets import draft_sheets
+    from draft_sheets import draft_sheets_with_readback
     from dwg_io import check_process_styles, write_dwg
-    from model_geometry import digest, prepare_geometry
+    from model_geometry import digest, prepare_geometry_with_readback
 
     source = step_input(args.step)
     target = args.output.resolve()
@@ -153,9 +152,9 @@ def build(args):
         stage = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=target.parent)))
         geometry = stage / "geometry.dxf"
         dxf = stage / "sheet.dxf"
-        geom_info = prepare_geometry(source, job, geometry)
-        sheet_info = draft_sheets(geometry, geom_info, job, dxf)
-        path_counts = check_process_styles(ezdxf.readfile(dxf))
+        geom_info, geometry_document = prepare_geometry_with_readback(source, job, geometry)
+        sheet_info, drawing_document = draft_sheets_with_readback(geometry_document, geom_info, job, dxf)
+        path_counts = check_process_styles(drawing_document)
         complete_dir = None
         path_report = None
         if machine_dir is not None:
@@ -163,7 +162,7 @@ def build(args):
             machine_dir.parent.mkdir(parents=True, exist_ok=True)
             staging_parent = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=machine_dir.parent)))
             staged_dir = staging_parent / "paths"
-            path_report = export_machine_paths(dxf, geom_info, sheet_info, staged_dir, geometry)
+            path_report = export_machine_paths(drawing_document, geom_info, sheet_info, staged_dir, geometry_document)
             complete_dir = (staged_dir, machine_dir)
         final = dxf
         native = None
@@ -225,7 +224,7 @@ def main():
             values = load_profile(path)
         result = {"profile": str(path), "title_values": values}
     else:
-        from model_geometry import inventory
+        from step_inventory import inventory
 
         result = inventory(step_input(args.step))
         if args.output:
