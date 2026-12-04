@@ -86,12 +86,13 @@ def aligned_endpoint(p,geometry):
     raise ValueError(f"斜向尺寸取点 {p} 未对应到实际图元的端点。")
 
 
-def derived(geometry, cut_layer, fold_layer, ext):
+def derived(geometry, cut_layer, fold_layer, ext, openings):
     cut=[e for e in geometry if e.dxf.layer==cut_layer]
     fold=[e for e in geometry if e.dxf.layer==fold_layer and e.dxftype()=="LINE"]
     creases=[(Vec2(e.dxf.start),Vec2(e.dxf.end)) for e in fold]
     anchors=[p for e in cut for p in snap_points(e)]
     circles=[e for e in cut if e.dxftype()=="CIRCLE"]
+    bore_circles={e for opening in openings for e in opening["edges"] if e.dxftype()=="CIRCLE"}
     seg=[(Vec2(e.dxf.start),Vec2(e.dxf.end)) for e in cut if e.dxftype()=="LINE"]
     result=[]
     def add(axis,a,b,side,feature):
@@ -100,17 +101,19 @@ def derived(geometry, cut_layer, fold_layer, ext):
     seen_radii=set()
     for circle in circles:
         radius=circle.dxf.radius
-        if round(radius,5) not in seen_radii:
+        feature="hole_diameter" if circle in bore_circles else "outline_diameter"
+        key=(feature,round(radius,5))
+        if key not in seen_radii:
             center=Vec2(circle.ocs().to_wcs(circle.dxf.center))
-            result.append({"type":"diameter","center":list(center),"radius":radius,"angle":32,"feature":"hole_diameter"})
-            seen_radii.add(round(radius,5))
+            result.append({"type":"diameter","center":list(center),"radius":radius,"angle":32,"feature":feature})
+            seen_radii.add(key)
     for axis,side in [(0,"bottom"),(1,"right")]:
         if not anchors:
             continue
         near_side=lambda p: p[1] if axis==0 else -p[0]
         zeros=sorted(anchors,key=lambda p:(round(p[axis],5),near_side(p)))
         base=zeros[0]
-        centers=sorted([Vec2(c.ocs().to_wcs(c.dxf.center)) for c in circles],key=lambda c:c[axis])
+        centers=sorted([Vec2(c.ocs().to_wcs(c.dxf.center)) for c in circles if c in bore_circles],key=lambda c:c[axis])
         previous=base
         for c in centers:
             if c[axis]-previous[axis]>TOL:

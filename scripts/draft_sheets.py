@@ -1,6 +1,7 @@
 """Compose editable model-space shop drawing sheets from reviewed, per-part DXF geometry."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 import math
 import os
@@ -624,7 +625,9 @@ def sheet_notes(part, spec, method, ext):
         values.append("成型外形 " + size_text(formed))
     if flat:
         size = part.get("blank_size_mm") or [ext.size.x,ext.size.y]
-        if method in ("sleeve","cap"):
+        if method=="native_carton":
+            tag = "工艺刀版已核展开" if part.get("template_confirmed") else "模型平展（生产压痕待核）"
+        elif method in ("sleeve","cap"):
             tag = "工艺展开" if part.get("template_confirmed") and part.get("compensation_recorded") else "名义展开"
         else:
             tag = "平面轮廓"
@@ -712,13 +715,20 @@ def dimension_line_collisions(dims, geometry, height):
 
 
 def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
-    report, _ = draft_sheets_with_readback(ezdxf.readfile(geometry_dxf),geometry_report,job,out_dxf)
+    inputs=data(geometry_report)
+    if inputs.get("geometry_dxf_sha256"):
+        with open(geometry_dxf,"rb") as stream:
+            if hashlib.file_digest(stream,"sha256").hexdigest()!=inputs["geometry_dxf_sha256"]:
+                raise ValueError("分件 DXF 与几何报告的 SHA-256 不一致，请使用本单从原始模型提取的文件。")
+    report, _ = draft_sheets_with_readback(ezdxf.readfile(geometry_dxf),inputs,job,out_dxf)
     return report
 
 
 def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
     """Draft from an opened geometry drawing and return the verified output document."""
     report, job = data(geometry_report),data(job)
+    if report.get("step_sha256") and job.get("step_sha256") and str(job["step_sha256"]).lower()!=report["step_sha256"]:
+        raise ValueError("作业单与分件几何的 STEP 哈希不一致，请核对原始模型版本。")
     title_values = effective_title_values(job)
     if source.units!=4 or str(report.get("units","mm")).lower()!="mm":
         raise ValueError("几何图和报告均须以毫米为单位。")
@@ -747,6 +757,8 @@ def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
             raise ValueError(f"{key} 重复的分件编号。")
         ids.add(key)
         spec = specs.get(key,{})
+        if "source_solids" in part and "solid_indices" in spec and part["source_solids"]!=spec["solid_indices"]:
+            raise ValueError(f"{key} 的作业单实体编号与本次几何来源不一致。")
         method = part.get("method") or part.get("kind","profile")
         flat = method not in ("views","projection","section")
         prefix = part.get("layer_prefix") or key
@@ -779,11 +791,13 @@ def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
             raise ValueError(f"{key} 缺少可排版的二维几何。")
         h = max(2.5,min(23., max(ext.size.x,ext.size.y)/55))
         openings=internal_openings(contour) if flat else []
+        if flat and "holes" in part and len(openings)!=part["holes"]:
+            raise ValueError(f"{key} 工程图有 {len(openings)} 个闭合内切口，当前分件的来源几何有 {part['holes']} 个，请核对原模型或刀版。")
         if flat:
             features=[]
             if spec.get("auto_feature_dimensions",True):
                 folds=[e for e in drawn if e.dxf.layer==names.get("FOLD")]
-                features=opening_dimensions(openings,folds)+derived(drawn,names.get("CUT"),names.get("FOLD"),ext)
+                features=opening_dimensions(openings,folds)+derived(drawn,names.get("CUT"),names.get("FOLD"),ext,openings)
             if part.get("profile_front"):
                 features.extend(projection_dimensions(part,drawn,names))
         else:
@@ -863,6 +877,9 @@ def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
                          len(sheets)+1,len(report["parts"]))
         sheets.append({"id":key,"method":method,"part_category":category,
             "source_solids":part.get("source_solids",[]),
+            **({"cut_openings":[{"bounds_mm":[o["bounds"].extmin.x, o["bounds"].extmin.y,
+                                             o["bounds"].extmax.x, o["bounds"].extmax.y]} for o in openings]}
+               if flat else {}),
             "frame_mm":[x,0,x+width,height],"title_mm":title,"translation_mm":[dx,dy],
             "dimension_values_mm":[d.get_measurement() for d in dims],"node_check":checks,
             "dimension_sources":sources,"dimension_placements":placements,"flute_mark":mark_report,

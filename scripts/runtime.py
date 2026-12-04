@@ -79,12 +79,12 @@ def registered_ics_reader():
     return None
 
 
-def status():
+def status(acad=None, oda=None):
     python = Path(sys.executable) if current_has_packages() else cached_python()
-    acad, oda = installed_converters()
+    acad, oda = installed_converters(acad, oda)
     reader = registered_ics_reader()
     compiler = Path(os.environ.get("WINDIR","")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    writer = next((str(x) for x in (acad, oda) if x and Path(x).is_file()), None)
+    writer = acad or oda
     return {"platform": sysconfig.get_platform(), "python": str(python) if python else None,
             "cad_packages_detected": python is not None, "ics_reader_registered": reader,
             "ics_helper_compiler_detected": os.name == "nt" and compiler.is_file(),
@@ -162,14 +162,17 @@ def ensure(wheelhouse=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cmds = parser.add_subparsers(dest="command", required=True)
-    cmds.add_parser("status", help="检查当前环境，无需下载 CAD 依赖。")
+    inspect = cmds.add_parser("status", help="检查当前环境，无需下载 CAD 依赖。")
+    converter = inspect.add_mutually_exclusive_group()
+    converter.add_argument("--acad", help="本次出图使用的 AutoCAD Core Console 路径。")
+    converter.add_argument("--oda", help="本次出图使用的 ODA File Converter 路径。")
     setup = cmds.add_parser("ensure", help="复用已就绪的 Python，必要时准备用户专用运行环境。")
     setup.add_argument("--wheelhouse", type=Path, help="完全离线安装时指定同平台的 wheel 目录。")
     wheels = cmds.add_parser("wheels", help="一次下载本机平台所需的全部 wheels，供同平台同 Python 小版本复用。")
     wheels.add_argument("directory", type=Path)
     args = parser.parse_args()
     if args.command == "status":
-        result = status()
+        result = status(args.acad, args.oda)
     elif args.command == "ensure":
         result = {"python": str(ensure(args.wheelhouse))}
     else:

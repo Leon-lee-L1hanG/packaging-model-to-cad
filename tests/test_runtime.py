@@ -11,9 +11,31 @@ from unittest.mock import patch
 ENTRY = Path(__file__).resolve().parents[1] / "scripts/runtime.py"
 sys.path.insert(0, str(ENTRY.parent))
 import runtime
+import dwg_io
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_stale_configured_writer_does_not_hide_registered_writer(self):
+        with TemporaryDirectory() as folder:
+            registered = str(Path(folder) / "registered" / "accoreconsole.exe")
+            env = {"PATH": "", "ACCORECONSOLE": str(Path(folder) / "removed.exe"), "ODA_FILE_CONVERTER": ""}
+            with patch.dict(os.environ, env), patch.object(dwg_io, "_registered_core_console", return_value=registered):
+                self.assertEqual((registered, None), dwg_io.installed_converters())
+                self.assertEqual(registered, runtime.status()["dwg_writer_detected"])
+
+    def test_explicit_writer_is_used_by_status_and_missing_path_is_rejected(self):
+        with TemporaryDirectory() as folder:
+            writer = Path(folder) / ("ODAFileConverter.exe" if os.name == "nt" else "ODAFileConverter")
+            writer.touch(mode=0o700)
+            wire_path = str(writer.resolve())
+            proc = subprocess.run([sys.executable, "-S", "-X", "utf8", str(ENTRY), "status", "--oda", wire_path],
+                                  capture_output=True, check=True)
+            self.assertEqual(wire_path, json.loads(proc.stdout)["dwg_writer_detected"])
+            self.assertEqual((None, wire_path), dwg_io.installed_converters(oda=writer))
+            writer.unlink()
+            with self.assertRaisesRegex(ValueError, "找不到指定"):
+                dwg_io.installed_converters(oda=writer)
+
     def test_status_on_plain_python_has_no_install_side_effects(self):
         with TemporaryDirectory() as folder:
             runtime = Path(folder) / "runtime"

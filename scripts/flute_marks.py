@@ -61,6 +61,9 @@ def _flute_spec(part, spec):
         return None
     kind = _part_type(part, spec) if use_default and declared is not False else None
     if declared is None and not known_board and use_default:
+        # Formed review views carry no cutting path. Their shape alone does not establish stock.
+        if flute is None and (part.get("method") or part.get("kind")) in ("views", "section"):
+            return None
         paper_words = re.search(r"纸箱|纸板|纸盒|cardboard|paperboard|carton", material + str(part.get("name","")).lower())
         if not (obvious_other or negative) and (paper_words or kind):
             raise ValueError(f"{key}: 当前材质未明确是否为瓦楞纸板，请按实物或BOM填写 corrugated。")

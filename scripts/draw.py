@@ -1,6 +1,8 @@
 """Run a packaging model through the skill, publishing a drawing only after readback."""
 import argparse
 from contextlib import ExitStack
+import hashlib
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -109,6 +111,8 @@ def prepare_attachment(source, work_dir):
     suffix = source.suffix.lower()
     if not source.is_file() or suffix not in (".ics", ".step", ".stp"):
         raise ValueError("聊天附件需要是 CAXA 3D 的 .ics 或 STEP/STP 实体模型。")
+    if suffix != ".ics":
+        step_input(source)
     work_dir = work_dir.resolve()
     step, receipt = work_dir / "scene.step", work_dir / "inventory.json"
     require_new(step)
@@ -133,19 +137,20 @@ def prepare_attachment(source, work_dir):
     return result
 
 
-def build(args):
+def build(args, *, versioned=False):
     source = step_input(args.step)
 
     from draft_sheets import draft_sheets_with_readback
     from dwg_io import check_process_styles, write_dwg
     from model_geometry import digest, prepare_geometry_with_readback
 
-    target = args.output.resolve()
+    target = args.output.parent.resolve() / args.output.name
     if target.suffix.lower() not in (".dxf", ".dwg"):
         raise ValueError("请选择 .dwg 或 .dxf 输出。")
     report = target.with_suffix(target.suffix + ".json")
-    for path in (target, report):
-        require_new(path)
+    if not versioned:
+        for path in (target, report):
+            require_new(path)
     machine_dir = args.machine_paths.absolute() if args.machine_paths else None
     if machine_dir is not None:
         require_new(machine_dir)
@@ -153,7 +158,8 @@ def build(args):
         if any(path == machine_dir or path in machine_dir.parents or machine_dir in path.parents
                for path in (target,report)):
             raise ValueError("请将加工路径目录与工程图、报告放在独立位置。")
-    job = json.loads(args.job.read_text(encoding="utf-8-sig"))
+    job_bytes = args.job.read_bytes()
+    job = json.loads(job_bytes.decode("utf-8-sig"))
     if not isinstance(job, dict) or type(job.get("title_labels", True)) is not bool:
         raise ValueError("作业单应为 JSON 对象；可选 title_labels 只接受 true 或 false。")
     if not job.get("step_sha256"):
@@ -163,7 +169,7 @@ def build(args):
         stage = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=target.parent)))
         geometry = stage / "geometry.dxf"
         dxf = stage / "sheet.dxf"
-        geom_info, geometry_document = prepare_geometry_with_readback(source, job, geometry)
+        geom_info, geometry_document = prepare_geometry_with_readback(source, job, geometry, job_dir=args.job.resolve().parent)
         sheet_info, drawing_document = draft_sheets_with_readback(geometry_document, geom_info, job, dxf)
         path_counts = check_process_styles(drawing_document)
         complete_dir = None
@@ -180,18 +186,74 @@ def build(args):
         if target.suffix.lower() == ".dwg":
             final = stage / "sheet.dwg"
             native = write_dwg(dxf, final, args.acad, args.oda)
-        manifest = {"drawing_sha256": digest(final), "geometry": geom_info, "drawing": sheet_info,
+        manifest = {"drawing_sha256": digest(final), "job_sha256": hashlib.sha256(job_bytes).hexdigest(),
+                    "geometry": geom_info, "drawing": sheet_info,
                     "process_entity_counts":path_counts, "dwg_readback": native}
         if path_report is not None:
             manifest["machine_paths"] = path_report
         staged_report = stage / "report.json"
         write_json(staged_report, manifest)
-        publish([(staged_report, report), (final, target)], complete_dir)
+        requested = target
+        for version in count(1):
+            if version > 1:
+                target = requested.with_stem(f"{requested.stem}_v{version}")
+                report = target.with_suffix(target.suffix + ".json")
+            try:
+                require_new(target)
+                require_new(report)
+                publish([(staged_report, report), (final, target)], complete_dir)
+                break
+            except FileExistsError:
+                if not versioned or not any(path.exists() or path.is_symlink() for path in (target, report)):
+                    raise
     result = {"drawing": str(target), "report": str(report), "sheets": len(sheet_info["sheets"]),
               "native_dimensions": sheet_info["native_dimensions"]}
+    unresolved = [row for row in geom_info.get("excluded_parts", [])
+                  if row["reason"] in ("unknown", "selection_unverified")]
+    if unresolved:
+        result["unresolved_parts"] = unresolved
     if machine_dir is not None:
         result["machine_paths"] = str(machine_dir)
     return result
+
+
+def verify_delivery(step, job, drawing):
+    """Verify an earlier engineering drawing before attaching it again."""
+    source = step_input(step)
+    target = drawing.resolve(strict=True)
+    if target.suffix.lower() not in (".dwg", ".dxf"):
+        raise ValueError("请选择要重新交付的 DWG 或 DXF。")
+    report = target.with_suffix(target.suffix + ".json")
+    info = json.loads(report.read_text(encoding="utf8"))
+    if not isinstance(info, dict) or not isinstance(info.get("geometry"), dict):
+        raise ValueError("绘图报告格式不完整，请选择生成时随图保存的报告。")
+    if not info.get("job_sha256"):
+        raise ValueError("这份报告没有作业单哈希，无法核对本次作业版本。")
+    if (target.suffix.lower() == ".dwg") != (info.get("dwg_readback") is not None):
+        raise ValueError("成品 CAD 扩展名与绘图报告记录的交付格式不符。")
+    def check_file(path, expected, label):
+        with path.open("rb") as file:
+            actual = hashlib.file_digest(file, "sha256").hexdigest()
+        if actual != expected:
+            raise ValueError(f"{label}与绘图报告的 SHA-256 不一致，请核对版本：{path}")
+    check_file(source,info["geometry"].get("step_sha256"),"STEP 模型")
+    check_file(target,info.get("drawing_sha256"),"成品 CAD")
+    job_bytes=job.read_bytes()
+    if hashlib.sha256(job_bytes).hexdigest()!=info["job_sha256"]:
+        raise ValueError(f"作业单与绘图报告的 SHA-256 不一致，请核对版本：{job}")
+    native=[p for p in info["geometry"].get("parts",[]) if p.get("method")=="native_carton"]
+    if native:
+        specs={spec.get("id",f"P{n}"):spec for n,spec in enumerate(json.loads(job_bytes)["parts"],1)}
+        for part in native:
+            process=specs.get(part["id"],{}).get("process") or {}
+            keys=["flat_step","dieline_dxf"] if part.get("template_confirmed") else ["flat_step"]
+            for key in keys:
+                expected=part.get(key+"_sha256")
+                filename=process.get(key)
+                if not expected or not isinstance(filename,str) or str(process.get(key+"_sha256")).lower()!=expected:
+                    raise ValueError(f"{part['id']} 的 {key} 缺少与报告一致的来源记录。")
+                check_file(job.resolve().parent/filename,expected,f"{part['id']} 的 {key}")
+    return {"drawing": str(target), "report": str(report), "verified": True}
 
 
 def main():
@@ -211,6 +273,10 @@ def main():
     draw.add_argument("--oda", help="Path to ODAFileConverter (or set ODA_FILE_CONVERTER).")
     draw.add_argument("--machine-paths", type=Path, metavar="NEW_DIRECTORY",
                       help="Also write local-origin CUT/FOLD-only DXFs for the flat components.")
+    verify = cmds.add_parser("verify-delivery", help="重新发送既有成果前核对 STEP、作业单和 CAD 的内容。")
+    verify.add_argument("step", type=Path)
+    verify.add_argument("job", type=Path)
+    verify.add_argument("drawing", type=Path)
     native = cmds.add_parser("export-ics", help="Use CAXA 3D on Windows to export STEP.")
     native.add_argument("source", type=Path)
     native.add_argument("output", type=Path)
@@ -223,6 +289,8 @@ def main():
     args = parser.parse_args()
     if args.command == "build":
         result = build(args)
+    elif args.command == "verify-delivery":
+        result = verify_delivery(args.step, args.job, args.drawing)
     elif args.command == "export-ics":
         result = export_ics(args.source, args.output)
     elif args.command == "prepare-attachment":

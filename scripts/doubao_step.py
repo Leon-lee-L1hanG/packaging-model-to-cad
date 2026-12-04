@@ -15,7 +15,7 @@ def main():
     args = parser.parse_args()
     target = args.destination / (args.step.stem + "_打样图.dxf")
     result = build(argparse.Namespace(step=args.step, job=args.job, output=target, machine_paths=None,
-                                      acad=None, oda=None))
+                                      acad=None, oda=None), versioned=True)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

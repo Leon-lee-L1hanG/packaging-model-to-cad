@@ -2,6 +2,70 @@
 import re
 
 
+# Read the noun being drawn: a product tray is packaging; the motor inside it is not.
+# Ambiguous leaves (panel, bracket, a serial number) have no intrinsic role.
+_PACK_NAME = re.compile(
+    r"纸箱|箱片|纸盒|包装箱|半页箱|围框|天地盖|天盖|地盖|平卡|刀卡|纸隔板|纸垫板|"
+    r"纸板|蜂窝板|瓦楞|珍珠[棉绵綿]|泡棉|缓冲垫|内衬|端衬|衬垫|护角|护边|护垫|保护垫|产品托|"
+    r"栈板|棧板|木托盘|纸托|运输托盘|纸护|手挽孔侧板|"
+    r"\b(?:carton|corrugated|pallet|divider|dunnage|cushion|foam|epe|insert|liner|sleeve|packing tray|product tray)\b", re.I)
+_PRODUCT_NAME = re.compile(
+    r"被包(?:装)?(?:的)?(?:产品|设备|物)|产品|主机|整机|机柜|设备|电机|电控柜|"
+    r"控制柜|门锁|侧门组|反应器|培养系统|包装机|成型机|"
+    r"\b(?:product|payload|motor|controller|machine body|equipment|chassis)\b", re.I)
+_PACK_MATERIAL = re.compile(r"瓦楞|纸板|蜂窝纸|泡棉|珍珠[棉绵綿]|发泡聚乙烯|\b(?:EPE|EVA|corrugated|foam|cardboard)\b",re.I)
+_GENERIC_LEAF = re.compile(r"(?:open cascade step translator.*|(?:零件|部件|实体|设计|part|solid|body|shape|component|none|unnamed)[\s.()_\d-]*|[\d._-]+)", re.I)
+_PRODUCT_GROUP = re.compile(r"(?:产品|被包装产品|被包物|产品本体|主机|整机|设备本体|product|payload)(?:[ _-]*(?:总成|总装|装配|assembly))?[ _-]*\d*",re.I)
+
+
+def _leaf_role(name):
+    normalized = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", name).replace("_"," ")
+    package = list(_PACK_NAME.finditer(normalized))
+    product = list(_PRODUCT_NAME.finditer(normalized))
+    if product and (not package or product[-1].start() > package[-1].start()):
+        return "product"
+    return "packaging" if package else ""
+
+
+def packaging_identity(spec, names, assembly_paths, excluded_products):
+    """Return the evidence for selection or the reason to withhold this whole part."""
+    indices = spec["solid_indices"]
+    if excluded_products.intersection(indices):
+        return False, "选件中包含本作业单已明确为被包产品的实体。"
+    for i in indices:
+        paths = assembly_paths.get(i, ())
+        product_paths = [path for path in paths if any(_PRODUCT_GROUP.fullmatch(node.strip()) for node in path)]
+        if product_paths:
+            return False, f"实体 {i} 的原生装配路径指向被包产品：" + " / ".join(product_paths[0])
+    source_roles = [_leaf_role(names.get(i,"")) for i in indices]
+    name_role = _leaf_role(str(spec.get("name") or ""))
+    if "product" in source_roles or name_role == "product":
+        return False, "原生实体名或本单分件名称指向被包产品。请核对实体编号和装配用途。"
+    if all(role == "packaging" for role in source_roles):
+        return True, "已按实体编号核对 STEP 包装零件名。"
+    basis = spec.get("selection_basis")
+    if isinstance(basis,str) and basis.strip().casefold() not in ("","待核","待确认","未知","unknown","none"):
+        return True, basis.strip()
+    bom = spec.get("pallet_bom")
+    if part_category(spec)=="pallet" and isinstance(bom,dict) and bom.get("rows") and bom.get("basis"):
+        return True, "按本托的装配明细及构件对应关系核对。"
+    # Older reviewed jobs may bind a named part to a packaging process/material or
+    # grouped installation evidence, even when the exporter wrote placeholder names.
+    method = spec.get("method")
+    process = spec.get("process") or {}
+    if method in ("sleeve","cap","native_carton") and isinstance(process,dict) and process.get("basis"):
+        return True, "按经模型核对的箱型和本件加工依据选件。"
+    spec_name = str(spec.get("name") or "")
+    if any(names.get(i) and not role and not _GENERIC_LEAF.fullmatch(names[i]) and names[i] not in spec_name
+           for i,role in zip(indices,source_roles)):
+        return False, "STEP 原名未能证实该包装用途。请补充对应编号的 selection_basis。"
+    named_part = name_role == "packaging" or re.search(r"垫片|垫板|隔板|挡板|侧板|开槽盖|箱体|底盖|底托",spec_name)
+    if named_part and (_PACK_MATERIAL.search(str(spec.get("material") or "")) or
+            (len(indices)>1 and str(spec.get("group_basis") or "").strip())):
+        return True, "本单制造品名与包装用料或重复件装配依据相符。"
+    return False, "包装身份依据不足。请核对装配树、包装明细或当前工单中对应实体的用途，并填写 selection_basis。"
+
+
 def part_category(spec):
     """Return the sheet group. Other packaging shares the carton row."""
     declared = spec.get("part_category")

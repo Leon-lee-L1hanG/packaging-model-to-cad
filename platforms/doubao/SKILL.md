@@ -1,31 +1,27 @@
 ---
 name: packaging-model-to-cad
-description: 在豆包工作中，把 CAXA 原生 ICS 或 STEP 包装模型做成 CAD 打样图。授权的 Windows 本地电脑用 CAXA 读取 ICS、用 AutoCAD 或 ODA 写 DWG；云电脑读取 STEP/STP 并返回 DXF。
+description: 在豆包工作中用 CAXA ICS 或 STEP/STP 生成包装打样 DWG/DXF，支持改稿、重发、设置题签和生成按件的机用刀压路径。
 ---
 
-# 包装模型出 CAD 打样图
+# 豆包工作出包装打样图
 
-用户要求安装或更新时，解压并按宿主方式注册即可。用户想看效果时，直接把 `examples/fixture.dwg` 或 `examples/fixture.dxf` 作为预制样图附回对话。只有用户明确要求现场生成示例或上传模型出图时，才准备 CAD 依赖。
+在含 `scripts`、`examples` 的技能根目录执行。豆包专包解压后即为该目录。只有宿主成功附回用户可领取的文件，才算完成交付。
 
-先看用户指定的输入、输出和本次任务实际执行命令的位置。附件后缀大小写通用。
-
-| 本次附件与执行环境 | 读取模型及默认成果 |
+| 本次请求 | 处理方式 |
 | --- | --- |
-| CAXA `.ics`，豆包电脑版「本地电脑」可在有 CAXA 3D 和 DWG 写入程序的 Windows 上执行 | 使用原始 ICS，从下方的本地入口生成 DWG。中间 STEP 和作业单由 Agent 在任务目录内处理。 |
-| 只有 `.ics`，当前为云电脑 | 立即说明可在具备上述软件的 Windows 电脑版切换到「本地电脑」继续；留在云电脑时，请用户在 CAXA 3D 中导出 STEP 后补发，云端交付 DXF。 |
-| `.step` 或 `.stp` | 直接读取。默认交回 DXF；用户明确要 DWG 时，使用可调用 DWG 写入程序的环境。 |
+| 仅安装或看样 | 安装或更新按宿主注册技能。看样直接回传预制的 `examples/fixture.dwg` 或 `.dxf`，说明这是随包样图。无需准备出图环境。 |
+| 调整题签、修旧图字体 | “以后使用”在后续绘图的同一执行账户运行 `python scripts/draw.py title-profile --set 制图人 张工`。“仅本单”用该单 `title_values`。旧图双击可见中文的，可用 AutoCAD 的 `SCRIPT` 运行随包 `scripts/repair-sheet-fonts.scr` 并另存。 |
+| 重发刚生成的图 | 在原任务目录用 `python scripts/draw.py verify-delivery "<对应STEP>" "<原作业单>" "<已有CAD>"`。成功即附回返回的 `drawing`。无需装库或重画。报告过旧、文件被手改或版本不符时辨明用户要的稿件。 |
+| 修改上一版 | 保留手改稿和已确认工艺，以用户选定的版次为准。沿用同版 STEP，复制原作业单，只改所指字段，再出一版。 |
 
-桌面上打开了豆包并不代表命令就在 Windows 上执行。通过当前任务的本地命令工具操作已授权目录。若技能只在云端安装，可在已获准的本地任务目录解压同一豆包专包后从那里执行。用户已指定成果格式时，改变格式前先取得同意。OLE 文件头、共享流名和预览不足以单独确定建模软件或材料。
+## 发送本次模型并领取 CAD
 
-真实出图时先运行 `python scripts/runtime.py status`，根据 `inputs_after_setup` 和 `outputs_after_setup` 核对环境。满足本次格式要求后运行 `python scripts/runtime.py ensure`。后文命令中的 `python` 均用返回的解释器路径。缓存可复用，离线准备方式见[豆包操作说明](references/doubao.md)。
+1. 取得原始附件，核对任务实际执行命令的位置。STEP/STP 默认出 DXF，云电脑和本地电脑均可。原生 ICS 在有 CAXA 3D 的授权 Windows 读取，DWG 由 AutoCAD Core Console 或 ODA 写出。云端只有 ICS 时，说明可切至上述本地环境或从 CAXA 导出 STEP 再上传。用户已指定 DWG 时先取得同意才改交 DXF。文件后缀、OLE 文件头或缩略图不能确定材料。
+2. 真实制图前运行 `python scripts/runtime.py status` 核对所需组件。有指定的 `--acad` 或 `--oda` 路径时对探测和写图使用同一参数。匹配后才执行 `python scripts/runtime.py ensure`。后续 CAD 命令中的 `python` 使用返回的解释器。[设备与离线安装](../../references/doubao.md)
+3. 每份方案使用独立工作目录。ICS 运行 `python scripts/draw.py prepare-attachment "<原始ICS>" "<本单工作目录>"`，保留返回的 STEP 和清单。STEP/STP 将原附件按模型名保存在本单目录，运行 `python scripts/draw.py inspect "<本单STEP>" --output "<本单目录>/inventory.json"`。后续保持同一份 STEP 和原文件名。由 Agent 绑定本次 `step_sha256` 编制作业单。如有 `source_product_name` 用它辅助定位，再核对结构、数量与材料来源。用户已说无法补资料时，能确定的包装件先出审图，逐件写明影响下料的缺项。[选件与作业单](../../references/job.md)
+4. 常规 DXF 用 `python scripts/doubao_step.py "<STEP>" "<本单作业单>" "<成果目录>"`，同名新稿自动取 `_v2` 等后缀。要 DWG、指定名称或机用文件时，用 `python scripts/draw.py build "<STEP>" "<作业单>" "<新成果路径.dwg或.dxf>"`，机用另加 `--machine-paths "<新目录>"`。机用受阻且用户也要审图时，单独生成工程图，说明哪些件缺什么依据。
+5. 检查返回的报告、分件、数量、各页尺寸冲突及待核项。附回实际 `drawing`，名字以命令返回为准，平台仅收 ZIP 时把该 CAD 放入 ZIP。请求机用的核对 `manifest.json`，一并交付对应的单件 DXF 和清单。用户只要求审图时交对应的工程 CAD。
 
-1. 取得这次的原始附件，在对应执行环境使用独立工作目录和随包的 Python 依赖。**读取本地 ICS** 时执行 `python scripts/draw.py prepare-attachment "<本次模型.ics>" "<本单新工作目录>"`。使用返回的 `step` 路径、`step_sha256` 和实体清单。**读取 STEP** 时执行 `python scripts/draw.py inspect "<本次模型.step>"`。已有和当前输入核对过的作业单可复用。
-2. Agent 在任务内写 `job.json`，绑定本次实测的 STEP 哈希。结合实体、部件名及对话，选取包装件、数量和工艺。材料缺乏依据时标为待核；只有缺失信息会改变选件或加工方式时才补问。[作业单字段](references/job.md) · [制图规则](references/drawing-conventions.md)
-3. **DWG** 执行 `python scripts/draw.py build "<上一步的STEP>" "<本单job.json>" "<成果目录>/模型名_打样图.dwg"`。写入器使用本机 AutoCAD Core Console 或 ODA File Converter，可用 `--acad` 或 `--oda` 指定已安装程序。**DXF** 执行 `python scripts/doubao_step.py "<本单的STEP>" "<本单job.json>" "<成果目录>"`。
-4. 读取成功结果中的 `drawing`，将此实际文件通过宿主的文件交付功能附回对话。DWG 已经写出并回读才可交付。界面只接受 ZIP 时，把该份 CAD 原件放入 ZIP。若遇到设备未授权、原生导出失败、DWG 写入或回传受限，说明失败步骤和已完成的成果。
+从 `source_assembly_paths`、本单装配和 BOM 核对每个包装实体，被包产品及采购扣件留作参考；最终说明 `unresolved_parts`。有摇盖的整箱按当前成型与原生平展逐板对应。Windows 可用随包脚本从副本取得 Plano，云端需要本单原生平展 STEP 才能验证该类展开。手挽扣实体或安装干涉不等于纸板有通孔；先查该板自身的中面、内切口及同版刀图。[分件、手孔和整箱平展](../../references/job.md)
 
-矩形围框的整张下料长含单钉条和补偿后面板跨度，宽取补偿后的片高。长 > 2500 mm 或宽 > 1700 mm 即按两片接加工，两边均在限内可整片。默认左钉条，两片各带一条；相同片共图，标真实单片下料尺寸及每套片数。分片后单片仍超限时保留楞向并提示核对排料。
-
-每套纸箱及其他普通包装件排首行，栈板整托接在行末。珍珠棉从新行起排，单独绘各分件。整托和珍珠棉都附主、俯、右三视和轴测总视图，栈板同页附每托明细。按件选取合适图幅并协调同套图的大小，页码按阅读顺序连续填写。工程图使用毫米。白色连续实线为刀线，红色连续实线为压痕，尺寸线在各视图下方和右方从最外侧边引出。只在用户要求时另行导出按件的机用路径。
-
-交付前按当前附件和作业单核实分件、件数、孔槽、工艺及标题栏。用户明确要求运行示例时，可使用随包 `examples/fixture.step` 及配套作业单；收到其他模型时使用该次附件。
+纸箱件排首行，整托栈板接在行末，珍珠棉另排一行。整托及每种棉件附三视、轴测，栈板同页有每托明细。线性尺寸下方、右方外标，切割白实、压痕红实。围框默认左钉条，整张生产展开长 > 2500 mm 或宽 > 1700 mm 时做两片接，按实际单片标尺寸和每套片数。[制图与打样规则](../../references/drawing-conventions.md)

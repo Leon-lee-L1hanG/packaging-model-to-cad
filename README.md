@@ -19,7 +19,7 @@
 
 只配置本次实际执行出图的设备。仅有云电脑和 ICS 时，可在 CAXA 将模型导出为 STEP，再上传至同一任务。中间作业单由 Agent 准备。材料、数量和工艺可随模型一并说明。[豆包操作说明](references/doubao.md)
 
-右下题签保留优纳伯 UNI-PACKING 标识。可以对 Agent 说“以后制图人用张工，保存到本机，从这份图开始使用，备注留空”。随后可更新或清空单个栏位，一次性客户名和图号可随当次订单填写。[题签字段和命令](references/job.md)
+右下题签保留优纳伯 UNI-PACKING 标识。“以后制图人用张工”保存到当前绘图账户；“只改这张的制图人”仅作用于本单。若需要重发已经生成的图，同事可说“重发刚才那一版”，Agent 会核对原模型、作业单和成果后重新附上。修改同一份模型再出 DXF 时，豆包保留两份稿件。[题签与本单字段](references/job.md)
 
 ### 执行环境与离线复用
 
@@ -42,7 +42,9 @@ python scripts/runtime.py ensure --wheelhouse "wheelhouse"
 
 矩形围框默认左钉条。以整张生产展开计算板长和板宽，板长含钉条，板宽按成片高度。**板长大于 2500 mm 或板宽大于 1700 mm，任一项超限即做两片接。** 两边恰好等于限值时仍可做一片。两片接每片含一个长面、一个宽面和一条左钉条。相同片型画一片，按每个围框两片计数。若拆分后单片仍超限，图内提示核对排料板幅。确定工艺尺寸时使用已确认的压线跨度、片高及钉条宽。缺少工艺依据时图内标示“名义展开”。[制图规则](references/drawing-conventions.md)
 
-重新生成示例时，以 `ensure` 返回的解释器执行 `scripts/draw.py build examples/fixture.step examples/job.json output/example.dxf --machine-paths output/paths`。工程图中可双击多行文字编辑品名、规格、材质、数量、备注。给打样机导入 `output/paths` 下的单件 DXF，并按同目录的 `manifest.json` 核对数量和单位。切割为白色实线 `CUT`（ACI 7），压痕为红色实线 `FOLD`（ACI 1），两者线型均为 CONTINUOUS。
+整箱带摇盖时，提供同一版成型与原生平展，两者逐板核对后生成展开审图。若模型只显示独立手挽扣而箱板上没有切口，保留实际板形。内装产品和包装分件从装配树分别核对。生产压线需要同版工艺依据。[整箱平展与选件说明](references/job.md)
+
+重新生成示例时，以 `ensure` 返回的解释器执行 `scripts/draw.py build examples/fixture.step examples/job.json output/example.dxf --machine-paths output/paths`。工程图可双击编辑制造备注。机用文件取 `output/paths` 下的单件 DXF，按 `manifest.json` 核对数量和单位。切割为白色实线 CUT（ACI 7），压痕为红色实线 FOLD（ACI 1）。
 
 ## 旧版 CAD 中文显示为问号
 

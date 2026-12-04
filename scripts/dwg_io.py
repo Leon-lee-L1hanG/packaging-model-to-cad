@@ -213,9 +213,25 @@ def _registered_core_console():
     return None
 
 
-def installed_converters():
-    acad = os.getenv("ACCORECONSOLE") or shutil.which("accoreconsole")
-    oda = os.getenv("ODA_FILE_CONVERTER") or shutil.which("ODAFileConverter")
+def _converter_path(value):
+    if not value:
+        return None
+    executable = os.path.expandvars(os.path.expanduser(str(value).strip().strip('"')))
+    found = shutil.which(executable)
+    return str(Path(found).resolve()) if found else None
+
+
+def installed_converters(acad=None, oda=None):
+    if acad and oda:
+        raise ValueError("请选择一个 DWG 转换器。")
+    if acad or oda:
+        path = _converter_path(acad or oda)
+        if not path:
+            raise ValueError(f"找不到指定的 DWG 转换程序：{acad or oda}")
+        return (path, None) if acad else (None, path)
+
+    acad = _converter_path(os.getenv("ACCORECONSOLE")) or _converter_path("accoreconsole")
+    oda = _converter_path(os.getenv("ODA_FILE_CONVERTER")) or _converter_path("ODAFileConverter")
     if acad or oda:
         return acad, oda
     acad = _registered_core_console()
@@ -223,21 +239,14 @@ def installed_converters():
         root = Path(os.environ["ProgramFiles"])
         for vendor in ("ODA", "Open Design Alliance"):
             candidates = sorted((root/vendor).glob("ODAFileConverter*/ODAFileConverter.exe"), reverse=True)
-            if candidates:
-                oda = str(candidates[0])
+            oda = next((str(path) for path in candidates if path.is_file()), None)
+            if oda:
                 break
     return acad, oda
 
 
 def write_dwg(dxf, dwg, acad=None, oda=None):
-    if acad and oda:
-        raise ValueError("请选择一个 DWG 转换器。")
-    if not (acad or oda):
-        acad, oda = installed_converters()
-    if acad and Path(acad).is_file():
-        acad = str(Path(acad).resolve())
-    if oda and Path(oda).is_file():
-        oda = str(Path(oda).resolve())
+    acad, oda = installed_converters(acad, oda)
     dwg = Path(dwg)
     if dwg.exists(): raise FileExistsError(dwg)
     with tempfile.TemporaryDirectory() as temp:

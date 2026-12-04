@@ -144,7 +144,7 @@ class ExportScene
     {
         Console.OutputEncoding = new UTF8Encoding(false);
         try {
-            if (args.Length != 2) throw new ArgumentException("ExportScene SOURCE.ics NEW.stp");
+            if (args.Length != 2 && args.Length != 3) throw new ArgumentException("ExportScene SOURCE.ics NEW.stp [FLAT_CARTON_NAME]");
             string source = Path.GetFullPath(args[0]), output = Path.GetFullPath(args[1]);
             if (!File.Exists(source) || File.Exists(output) || File.Exists(output + ".stp"))
                 throw new IOException("输入不存在或输出文件已存在。");
@@ -156,7 +156,8 @@ class ExportScene
                     throw new IOException("原生软件打开了其他文件。");
                 object shape = Invoke(page, "Shape", Get);
                 Stage("导出 STEP");
-                Invoke(shape, "Export", Call, output, 4);
+                if (args.Length == 3) ExportFlatCopy(shape, args[2], output);
+                else Invoke(shape, "Export", Call, output, 4);
                 if (!File.Exists(output) && File.Exists(output + ".stp"))
                     File.Move(output + ".stp", output);
             }
@@ -166,6 +167,45 @@ class ExportScene
         } catch (Exception error) {
             Console.Error.WriteLine(error.GetBaseException().Message);
             return 1;
+        }
+    }
+
+    static IEnumerable<object> Children(object shape)
+    {
+        object children = Invoke(shape, "ChildShapes", Get);
+        foreach (object node in (System.Collections.IEnumerable)children) yield return node;
+    }
+
+    static void ExportFlatCopy(object shape, string cartonName, string output)
+    {
+        object carton = null;
+        foreach (object child in Children(shape)) {
+            if (!String.Equals(Convert.ToString(Invoke(child,"Name",Get)),cartonName,StringComparison.OrdinalIgnoreCase)) continue;
+            if (carton != null) throw new InvalidOperationException("同名箱体不唯一，请在 CAXA 中选定目标箱体。");
+            carton = child;
+        }
+        if (carton == null) throw new InvalidOperationException("找不到同名的顶层箱体装配。");
+        var states = new List<object>();
+        var suppression = new List<bool>();
+        int flat = -1;
+        foreach (object node in Children(carton)) {
+            object state = Invoke(node,"InstanceShape",Get);
+            string name = Convert.ToString(Invoke(state,"Name",Get)).Trim().ToLowerInvariant();
+            if (name == "plano" || name == "flat") {
+                if (flat != -1) throw new InvalidOperationException("有多个平展态，请在 CAXA 中核实。");
+                flat = states.Count;
+            } else if (name != "closed" && name != "opened" && name != "open" && name != "folded") {
+                throw new InvalidOperationException("箱体含未识别的状态节点，请在 CAXA 中核实。");
+            }
+            states.Add(state);
+            suppression.Add(Convert.ToBoolean(Invoke(state,"Suppressed",Get)));
+        }
+        if (flat == -1 || states.Count < 2) throw new InvalidOperationException("没有可核实的原生平展态。");
+        try {
+            for (int i=0; i<states.Count; i++) Invoke(states[i],"Suppressed",BindingFlags.SetProperty,i!=flat);
+            Invoke(shape,"Export",Call,output,4);
+        } finally {
+            for (int i=0; i<states.Count; i++) Invoke(states[i],"Suppressed",BindingFlags.SetProperty,suppression[i]);
         }
     }
 }

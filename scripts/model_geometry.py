@@ -16,7 +16,7 @@ from OCP.HLRAlgo import HLRAlgo_Projector
 from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
 from step_inventory import digest, inventory, read_solids
-from part_categories import part_category
+from part_categories import part_category, packaging_identity
 from pallet_bom import make_pallet_bom
 
 
@@ -177,11 +177,17 @@ def sleeve_exceeds_sheet(length, width):
     return length > 2500. + 1e-7 or width > 1700. + 1e-7
 
 
+def source_note(value):
+    note = value.strip() if isinstance(value, str) else ""
+    # Older reports could serialize a JSON null as the literal word "None".
+    return "" if note.casefold() in ("null", "none", "待核", "待确认", "未知") else note
+
+
 def blank(box, options):
     a, b = box["midplane_mm"]
     h = box["outside_mm"][2]
     (a,b), spans_known = adjusted(options,"panel_spans_mm","panel_adjust_mm",[a,b])
-    basis = str(options.get("basis","")).strip()
+    basis = source_note(options.get("basis"))
     info = {**box, "thickness_mm":box["wall_mm"], "applied_panel_spans_mm":[a,b],
             "process_basis":basis,"template_confirmed":options.get("confirmed") is True and bool(basis)}
     if box["kind"] == "sleeve":
@@ -394,16 +400,21 @@ def draw_views(drawing, shape, layers, section=None, *, isometric=False, profile
     return {"views":placed,"size_mm":size,"basis":"沿源装配坐标作第三角法正交投影，剖视按指定位置求精确平面交集。"}
 
 
-def load_step(path, reference_shapes=None):
-    return [cq.Solid(shape) for shape in read_solids(path, reference_shapes)]
+def load_step(path, reference_shapes=None, product_names=None, assembly_paths=None):
+    return [cq.Solid(shape) for shape in read_solids(path, reference_shapes, product_names, assembly_paths)]
 
 
-def draw_part(drawing, spec, selected, layers):
+def draw_part(drawing, spec, selected, layers, job_dir=None, carton_family=None):
     method=spec.get("method")
     category=part_category(spec)
     body=selected[0]
     if any(not s.isValid() or s.Volume()<=0 for s in selected):
         raise ValueError("选定实体未通过几何有效性检查。")
+    from native_carton import draw_native_carton, named_carton_body
+    if method in ("cap", "sleeve", "profile") and named_carton_body(spec.get("name")):
+        raise ValueError("半页箱本体须使用已核对的原生平展 native_carton 或同版刀图；仅有成型体时可选 views。")
+    if method=="native_carton":
+        return draw_native_carton(drawing,spec,selected,layers,job_dir,carton_family)
     rotations=spec.get("representative_rotations_z_deg")
     if rotations is not None and method not in ("views","section"):
         raise ValueError("代表件旋转归并仅用于 views 或 section。")
@@ -437,7 +448,7 @@ def draw_part(drawing, spec, selected, layers):
         info["pieces_per_instance"]=1
         return info
     if method not in ("profile","sleeve","cap"):
-        raise ValueError("method 只支持 profile、sleeve、cap、views、section。")
+        raise ValueError("method 只支持 profile、sleeve、cap、native_carton、views、section。")
     if len(selected)>1:
         if not str(spec.get("group_basis") or "").strip():
             raise ValueError("多实体共用一件图纸时请记录材质、楞向和关键特征一致的 group_basis。")
@@ -476,11 +487,12 @@ def draw_part(drawing, spec, selected, layers):
         process={**process,"pieces_per_instance":2}
     points,folds,info=blank(box,process)
     write_blank(drawing,points,folds,layers)
+    info["holes"]=0  # These verified rectangular templates have no closed internal cuts.
     info["size_mm"]=info["blank_size_mm"]
     return info
 
 
-def prepare_geometry(step_path, job, out_dxf):
+def prepare_geometry(step_path, job, out_dxf, *, job_dir=None):
     """Write each selected packaging part at its own (0,0) on P<n>_* layers.
 
     STEP solid_indices are one-based and use the order returned by inventory().
@@ -488,11 +500,11 @@ def prepare_geometry(step_path, job, out_dxf):
     All dimensions and section coordinates are in mm. Explicit root-level
     step_sha256 (optional) binds the reviewed selection to the model revision.
     """
-    report, _ = prepare_geometry_with_readback(step_path, job, out_dxf)
+    report, _ = prepare_geometry_with_readback(step_path, job, out_dxf, job_dir=job_dir)
     return report
 
 
-def prepare_geometry_with_readback(step_path, job, out_dxf):
+def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
     """Return the generated-part report and its audited disk readback."""
     step, target=Path(step_path),Path(out_dxf)
     if target.suffix.lower()!=".dxf" or step.resolve()==target.resolve():
@@ -500,8 +512,8 @@ def prepare_geometry_with_readback(step_path, job, out_dxf):
     identity=digest(step)
     if job.get("step_sha256") and str(job["step_sha256"]).lower()!=identity:
         raise ValueError("STEP 校验值与已选件版本不一致。")
-    references=[]
-    solids=load_step(step,references)
+    references, names, assembly_paths = [], {}, {}
+    solids=load_step(step,references,names,assembly_paths)
     exclusions=job.get("reference_exclusions",{})
     if (not isinstance(exclusions,dict) or
             set(exclusions)!={str(r["reference_index"]) for r in references} or
@@ -517,22 +529,9 @@ def prepare_geometry_with_readback(step_path, job, out_dxf):
     drawing.document.linetypes.new("VIEW_HIDDEN",dxfattribs={"description":"Hidden edge","pattern":[6,4,-2]})
     parts,used,ids=[],set(),set()
     skipped=[]
-    pallet_groups = [set(row["solid_indices"]) for row in specs
-                     if isinstance(row,dict) and row.get("role")=="packaging"
-                     and not row.get("assembly_reference") and part_category(row)=="pallet"
-                     and isinstance(row.get("solid_indices"),list)
-                     and all(type(i) is int for i in row["solid_indices"])]
-    # Older jobs sometimes included an unflagged assembly projection alongside
-    # the individual manufactured components drawn from the same solids.
-    detail_indices=set()
-    for row in specs:
-        if not isinstance(row,dict) or row.get("role")!="packaging" or row.get("assembly_reference"):
-            continue
-        indices=row.get("solid_indices")
-        if not isinstance(indices,list):
-            continue
-        if row.get("method")!="views" or len(indices)==1 or row.get("representative_rotations_z_deg") is not None:
-            detail_indices.update(i for i in indices if type(i) is int)
+    product_indices = {i for row in specs if isinstance(row,dict) and row.get("role")=="product"
+                       and isinstance(row.get("solid_indices"),list) for i in row["solid_indices"] if type(i) is int}
+    candidates = []
     for n,spec in enumerate(specs,1):
         if not isinstance(spec,dict):
             raise ValueError("每个部件必须单独给出选件记录。")
@@ -541,8 +540,8 @@ def prepare_geometry_with_readback(step_path, job, out_dxf):
             raise ValueError("部件 id 为空或重复。")
         ids.add(pid)
         role=spec.get("role")
-        if role not in ("packaging","product","assembly","reference"):
-            raise ValueError(f"{pid} 的 role 须说明是包装分件、产品、总装或参考件。")
+        if role not in (None,"unknown","packaging","product","assembly","reference"):
+            raise ValueError(f"{pid} 的 role 须说明是包装分件、产品、总装、参考件或待核件 unknown。")
         indices=spec.get("solid_indices")
         if (not isinstance(indices,list) or not indices or
                 any(type(i) is not int or not 1<=i<=len(solids) for i in indices) or len(indices)!=len(set(indices))):
@@ -550,17 +549,33 @@ def prepare_geometry_with_readback(step_path, job, out_dxf):
         overview=spec.get("assembly_reference",False)
         if type(overview) is not bool:
             raise ValueError("assembly_reference 须为 true 或 false。")
-        category=part_category(spec)
-        if (role=="packaging" and category!="pallet" and not overview
-                and any(set(indices)<=members for members in pallet_groups)):
+        entry={"id":pid,"name":spec.get("name",pid),"source_solids":indices}
+        if role!="packaging" or overview:
+            reason=source_note(spec.get("selection_basis"))
+            skipped.append({**entry,"reason":"assembly" if overview else role or "unknown",
+                            **({"detail":reason} if reason else {})})
+            continue
+        eligible, basis = packaging_identity(spec,names,assembly_paths,product_indices)
+        if not eligible:
+            skipped.append({**entry,"reason":"selection_unverified","detail":basis,
+                            "source_product_names":{str(i):names[i] for i in indices if i in names},
+                            "source_assembly_paths":{str(i):assembly_paths[i] for i in indices if i in assembly_paths}})
+            continue
+        candidates.append((n,pid,spec,part_category(spec),basis))
+    # Only eligible pieces may suppress another sheet as part of a pallet or an
+    # assembly overview. A rejected or unknown selection must not hide valid work.
+    pallet_groups = [set(row["solid_indices"]) for _,_,row,category,_ in candidates if category=="pallet"]
+    detail_indices = {i for _,_,row,_,_ in candidates if row.get("method")!="views" or len(row["solid_indices"])==1
+                      or row.get("representative_rotations_z_deg") is not None for i in row["solid_indices"]}
+    for n,pid,spec,category,basis in candidates:
+        indices=spec["solid_indices"]
+        if category!="pallet" and any(set(indices)<=members for members in pallet_groups):
             skipped.append({"id":pid,"name":spec.get("name",pid),"source_solids":indices,"reason":"part_of_pallet"})
             continue
-        if (role=="packaging" and category not in ("pallet","epe") and spec.get("method")=="views" and len(indices)>1
+        if (category not in ("pallet","epe") and spec.get("method")=="views" and len(indices)>1
                 and spec.get("representative_rotations_z_deg") is None and detail_indices.intersection(indices)):
-            overview=True
-        if role!="packaging" or overview:
             skipped.append({"id":pid,"name":spec.get("name",pid),"source_solids":indices,
-                            "reason":"assembly" if overview else role})
+                            "reason":"assembly"})
             continue
         if used.intersection(indices):
             raise ValueError(f"{pid} 引用了其他部件已使用的实体。")
@@ -577,7 +592,13 @@ def prepare_geometry_with_readback(step_path, job, out_dxf):
             style="VIEW_HIDDEN" if role=="HIDDEN" else "CONTINUOUS"
             drawing.add_layer(layer,color={"HIDDEN":8,"FOLD":1}.get(role,7),linetype=style)
         try:
-            info=draw_part(drawing,spec,[solids[i-1] for i in indices],layers)
+            selected=[solids[i-1] for i in indices]
+            from native_carton import check_tree_selection
+            family=check_tree_selection(spec,assembly_paths,{"closed","cerrado","成型","闭合"})
+            if spec.get("method")=="native_carton":
+                info=draw_part(drawing,spec,selected,layers,job_dir or step.parent,family)
+            else:
+                info=draw_part(drawing,spec,selected,layers)
             if category=="pallet":
                 info["pallet_bom"]=make_pallet_bom(spec,{i:solids[i-1] for i in indices},discrepancy,specs)
         except ValueError as exc:
@@ -585,26 +606,29 @@ def prepare_geometry_with_readback(step_path, job, out_dxf):
         method=spec["method"]
         assembly=method in ("views","section")
         folded=method in ("sleeve","cap")
-        default_count=1 if assembly and "instance_residuals_mm3" not in info else len(indices)*info["pieces_per_instance"]
+        default_count=1 if method=="native_carton" or (assembly and "instance_residuals_mm3" not in info) else len(indices)*info["pieces_per_instance"]
         quantity=spec.get("quantity",default_count)
         if type(quantity) is not int or quantity<=0:
             raise ValueError(f"{pid} 的 quantity 必须是实际正整数件数。")
         warnings=[]
+        quantity_basis=source_note(spec.get("quantity_basis"))
         if method=="sleeve":
             if quantity % info["pieces_per_instance"]:
                 raise ValueError(f"{pid} 的 quantity 应为每套实际下料片数，两片接用量须为每套围框数的两倍。")
-            if quantity!=default_count and not str(spec.get("quantity_basis") or "").strip():
+            if quantity!=default_count and not quantity_basis:
                 raise ValueError(f"{pid} 选中的围框按分片实为每套 {default_count} 片；不同用量须给出 quantity_basis。")
             if info["stock_warning"]:
                 warnings.append(info["stock_warning"])
         if folded and not(info["template_confirmed"] and info["compensation_recorded"]):
             warnings.append("纸箱展开仍属方案；请确认工艺来源、最终压线间距及侧舌或箱片高度。")
+        if method=="native_carton" and not info["template_confirmed"]:
+            warnings.append("模型平展的成对铰轴仅为审图折位，生产压痕及折压补偿待同版刀图核对。")
         if assembly:
             warnings.append("该图描述组件/零件的成型几何；刀路、分层加工和粘合应另行核对。")
-        if quantity!=default_count and not spec.get("quantity_basis"):
+        if quantity!=default_count and not quantity_basis:
             warnings.append(f"填报数量 {quantity} 与选中实体按模板计数 {default_count} 不同，请复核每套用量。")
         info.update(id=pid,kind=method,method=method,layer_prefix=prefix,layers=layers,
-                    part_category=category,
+                    part_category=category,selection_basis=basis,
                     source_solids=indices,solid=indices[0],name=spec.get("name",pid),
                     material=spec.get("material",""),quantity=quantity,notes=spec.get("notes",""),
                     origin_mm=[0.,0.],geometry_basis=info["basis"],warnings=warnings)
@@ -613,7 +637,9 @@ def prepare_geometry_with_readback(step_path, job, out_dxf):
                 info[key]=spec[key]
         parts.append(info)
     if not parts:
-        raise ValueError("作业中没有需要制造的纸箱方案分件。请选取箱体、盖、刀卡、隔板或配套内衬。")
+        details = [f"{row['id']}：{row.get('detail','实体用途待核。')}" for row in skipped
+                   if row["reason"] in ("selection_unverified","unknown")]
+        raise ValueError("本单没有已核实的包装制造分件。" + " ".join(details))
     if digest(step)!=identity:
         raise ValueError("读取过程中 STEP 已变更，请重新确认实体编号。")
     target.parent.mkdir(parents=True,exist_ok=True)
@@ -625,7 +651,7 @@ def prepare_geometry_with_readback(step_path, job, out_dxf):
         if audit.errors or audit.fixes or check.units!=4 or not len(check.modelspace()):
             raise ValueError("分件 DXF 回读失败。")
         os.replace(candidate,target)
-    result={"schema_version":1,"units":"mm","step_sha256":identity,"solid_count":len(solids),
+    result={"schema_version":1,"units":"mm","step_sha256":identity,"geometry_dxf_sha256":digest(target),"solid_count":len(solids),
             "total_solids":len(solids),"parts":parts,"unselected":sorted(set(range(1,len(solids)+1))-used),
             "machine_release":False}
     if skipped:
@@ -656,7 +682,8 @@ def main():
     else:
         if not args.job or not args.output_dxf:
             parser.error("Supply the job JSON and output DXF, or use --inventory.")
-        result=prepare_geometry(args.step,json.loads(args.job.read_text(encoding="utf-8-sig")),args.output_dxf)
+        result=prepare_geometry(args.step,json.loads(args.job.read_text(encoding="utf-8-sig")),args.output_dxf,
+                                job_dir=args.job.resolve().parent)
     serialized=json.dumps(result,indent=2,ensure_ascii=False)
     if args.report:
         args.report.parent.mkdir(parents=True,exist_ok=True)

@@ -22,6 +22,8 @@ from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
 from OCP.TopAbs import TopAbs_IN, TopAbs_ON
 from OCP.gp import gp_Ax2d, gp_Dir2d, gp_Pln, gp_Pnt2d
 
+from model_geometry import source_note
+
 
 TOL = 1e-6  # mm, endpoint topology and coplanarity
 PROCESSES = {"CUT": (7, "CONTINUOUS"), "FOLD": (1, "CONTINUOUS")}
@@ -179,7 +181,7 @@ def _check_paths(entities, part):
                     raise ValueError(f"{left.role}/{right.role} 路径存在中途穿越或异常接触。")
     cuts = [e for e in edges if e.role=="CUT"]
     folds = [e for e in edges if e.role=="FOLD"]
-    if not cuts or (part["method"] in ("sleeve","cap") and not folds):
+    if not cuts or (part["method"] in ("sleeve","cap","native_carton") and not folds):
         raise ValueError("缺少外轮廓或该展开所需的压痕实体。")
     endpoints = sorted((p for e in cuts for p in e.ends),key=lambda p:p.X())
     for i,p in enumerate(endpoints):
@@ -212,9 +214,10 @@ def _check_paths(entities, part):
         depth = inside_count(boundary,faces[:i]+faces[i+1:])
         hole_count += depth % 2
         material_area += (-1 if depth%2 else 1)*face.Area()
-    if part["method"]=="profile":
-        if hole_count!=part["holes"] or not math.isclose(material_area,part["area_mm2"],rel_tol=1e-7,abs_tol=1e-5):
-            raise ValueError("切割孔数或材料面积与源模型截面不符。")
+    if "holes" in part and hole_count!=part["holes"]:
+        raise ValueError("切割孔数与源模型的闭合内切口不符。")
+    if part["method"] in ("profile","native_carton") and not math.isclose(material_area,part["area_mm2"],rel_tol=1e-7,abs_tol=1e-5):
+        raise ValueError("切割材料面积与源模型截面不符。")
     for edge in folds:
         if inside_count(edge.shape.positionAt(.5).toPnt(),faces)%2!=1:
             raise ValueError("压痕穿过孔洞或位于材料以外。")
@@ -337,16 +340,28 @@ def export_machine_paths(drawing_dxf, geometry_report, drawing_report, new_outpu
             if method in ("section","views"):
                 result["skipped"].append({"id":part["id"],"reason":"成型视图没有下料刀路"})
                 continue
-            if method not in ("profile","cap","sleeve"):
+            if method not in ("profile","cap","sleeve","native_carton"):
                 raise ValueError(f"{part['id']}: 不支持该件的加工路径。")
-            if method in ("cap","sleeve") and not (part.get("template_confirmed") and part.get("compensation_recorded")):
-                raise ValueError(f"{part['id']}: 展开工艺与补偿须先确认。")
+            if method=="native_carton" and not (part.get("template_confirmed") and part.get("dieline_dxf_sha256")):
+                raise ValueError(f"{part['id']}: 原生平展为审图件，机用需核实本单工艺刀版与压痕端点。")
+            if method in ("cap","sleeve"):
+                if not part.get("template_confirmed") or not source_note(part.get("process_basis")):
+                    raise ValueError(f"{part['id']}: 展开工艺待核，请在 process.basis 记录本单工艺来源，核实后设 confirmed 为 true。")
+                if not part.get("compensation_recorded"):
+                    raise ValueError(f"{part['id']}: 请补全两向压线跨度和片高或侧舌的生产尺寸或补偿。")
+            model_count = 1 if method=="native_carton" else len(part["source_solids"]) * part["pieces_per_instance"]
+            quantity_basis = source_note(part.get("quantity_basis"))
+            if part["quantity"] != model_count and not quantity_basis:
+                raise ValueError(f"{part['id']}: 每套申报 {part['quantity']} 片，按模型为 {model_count} 片。"
+                                 "请核对用量或将本单指定数量的来源填入 quantity_basis。")
             if sheet["node_check"]["overlapping_or_zero_length_segments_removed"]:
                 raise ValueError(f"{part['id']}: 原始加工路径有重叠或零长边，须先核实加工通道。")
             try:
                 info = _export_part(groups,model_groups,part,sheet,package/f"P{i:02d}.dxf")
             except (ValueError,RuntimeError,ArithmeticError) as ex:
                 raise ValueError(f"{part['id']} 的加工路径未发布：{ex}") from ex
+            if quantity_basis:
+                info["quantity_basis"] = quantity_basis
             result["parts"].append(info)
         if not result["parts"]:
             raise ValueError("当前图只有成型视图，没有可导出的平面加工路径。")
