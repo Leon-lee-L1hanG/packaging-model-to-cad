@@ -59,7 +59,7 @@
       ],
       "name": "阶梯式衬垫",
       "method": "section",
-      "material": "示例泡棉",
+      "material": "示例珍珠棉",
       "section": {
         "axis": "x",
         "coordinate_mm": 575,

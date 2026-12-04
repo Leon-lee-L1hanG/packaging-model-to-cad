@@ -20,7 +20,7 @@ def _fit(rect, width, height):
     return min((x1-x0-2)/width, (y1-y0-2)/height)
 
 
-def add_sheet_layouts(doc, sheets):
+def add_sheet_layouts(doc, sheets, *, previous_layouts=()):
     """Add paper-only frames/notes and locked viewports onto the original geometry."""
     model = doc.modelspace()
     if VIEWPORT_LAYER not in doc.layers:
@@ -28,9 +28,19 @@ def add_sheet_layouts(doc, sheets):
     frames = [e for e in model if e.dxf.layer in FRAME_LAYERS]
     labels = list(model.query('TEXT[layer=="INFO"]'))
     cache = bbox.Cache()
+    generated = set()
+    for name in previous_layouts:
+        if name in doc.layouts and name.startswith("图纸") and name[2:].isdigit():
+            layout = doc.layouts.get(name)
+            if len(layout.query('VIEWPORT[layer=="SHEET_VIEWPORT"]')) == 1:
+                generated.add(name)
     for index, sheet in enumerate(sheets, 1):
         name = f"图纸{index:02d}"
-        if index==1 and "Layout1" in doc.layouts and all(
+        if name in generated:
+            paper = doc.layouts.get(name)
+            paper.delete_all_entities()
+            generated.remove(name)
+        elif index==1 and "Layout1" in doc.layouts and all(
                 e.dxftype()=="VIEWPORT" for e in doc.layouts.get("Layout1")):
             doc.layouts.rename("Layout1",name)
             paper = doc.layouts.get(name)
@@ -93,6 +103,8 @@ def add_sheet_layouts(doc, sheets):
         sheet["paper_layout"] = {"name":name, "size_mm":[297.,210.], "viewport":view.dxf.handle,
                                  "paper_per_model_mm":zoom, "dimension_text_height_mm":dim_height*zoom,
                                  "note_text_height_mm":note.dxf.char_height}
+    for name in generated:
+        doc.layouts.delete(name)
 
 
 def paper_layout_signature(doc):

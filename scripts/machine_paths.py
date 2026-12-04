@@ -312,7 +312,10 @@ def export_machine_paths(drawing_dxf, geometry_report, drawing_report, new_outpu
     if doc.units != 4 or audit.errors or audit.fixes or not math.isclose(doc.header["$LTSCALE"],1.):
         raise ValueError("源工程图需为本次生成的毫米图，且通过审计、全局线型比例为 1。")
     parts, sheets = geometry_report["parts"],drawing_report["sheets"]
-    if [p["id"] for p in parts] != [s["id"] for s in sheets] or len({p["layer_prefix"] for p in parts})!=len(parts):
+    by_id = {p["id"]:p for p in parts}
+    sheet_ids = {s["id"] for s in sheets}
+    if (len(by_id)!=len(parts) or len(sheet_ids)!=len(sheets) or sheet_ids!=by_id.keys()
+            or len({p["layer_prefix"] for p in parts})!=len(parts)):
         raise ValueError("分件清单与工程图不匹配。")
     groups = doc.modelspace().groupby(dxfattrib="layer")
     model = ezdxf.readfile(model_dxf)
@@ -326,7 +329,8 @@ def export_machine_paths(drawing_dxf, geometry_report, drawing_report, new_outpu
     with TemporaryDirectory(dir=target.parent) as tmp:
         package = Path(tmp)/"paths"
         package.mkdir()
-        for i,(part,sheet) in enumerate(zip(parts,sheets),1):
+        for i,sheet in enumerate(sheets,1):
+            part = by_id[sheet["id"]]
             method = part["method"]
             if method in ("section","views"):
                 result["skipped"].append({"id":part["id"],"reason":"成型视图没有下料刀路"})

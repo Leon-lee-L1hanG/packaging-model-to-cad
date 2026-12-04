@@ -1,6 +1,7 @@
 """Extract selected packaging components from STEP into separate millimetre DXF layers."""
 
 import argparse
+from collections import defaultdict
 import hashlib
 import json
 import math
@@ -18,6 +19,7 @@ from OCP.IFSelect import IFSelect_RetDone
 from OCP.STEPControl import STEPControl_Reader
 from OCP.TColStd import TColStd_SequenceOfAsciiString
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+from part_categories import part_category
 
 
 class CannotFlatten(ValueError):
@@ -234,7 +236,39 @@ def write_blank(drawing, points, folds, layers):
         line(a,b,"FOLD")
 
 
-def view_edges(solid, direction, right):
+def visible_intervals(edges):
+    """Draw shared projected board edges once, preserving all real endpoints."""
+    lines=defaultdict(list)
+    result=[]
+    for edge in edges:
+        if edge.geomType()!="LINE":
+            result.append(edge)
+            continue
+        a,b=edge.startPoint(),edge.endPoint()
+        u=(b-a).normalized()
+        if u.x < -1e-8 or (abs(u.x)<=1e-8 and u.y<0):
+            u=-u
+        key=(round(u.x,8),round(u.y,8),round(u.x*a.y-u.y*a.x,6))
+        lines[key].append((edge,a,b,u))
+    for intervals in lines.values():
+        if len(intervals)==1:
+            result.append(intervals[0][0])
+            continue
+        _,origin,_,u=intervals[0]
+        events=defaultdict(int)
+        for _,a,b,_ in intervals:
+            left,right=sorted(round((p-origin).dot(u),7) for p in (a,b))
+            events[left]+=1
+            events[right]-=1
+        previous,coverage=None,0
+        for position,change in sorted(events.items()):
+            if coverage and position-previous>1e-7:
+                result.append(cq.Edge.makeLine(origin+u*previous,origin+u*position))
+            previous,coverage=position,coverage+change
+    return result
+
+
+def view_edges(solid, direction, right, *, hidden=True, clean_lines=False):
     hlr = HLRBRep_Algo()
     hlr.Add(solid.wrapped)
     hlr.Projector(HLRAlgo_Projector(gp_Ax2(gp_Pnt(), gp_Dir(*direction), gp_Dir(*right))))
@@ -244,6 +278,9 @@ def view_edges(solid, direction, right):
     groups = {}
     for layer, compounds in (("VIEW", [result.VCompound(),result.Rg1LineVCompound(),result.OutLineVCompound()]),
                              ("HIDDEN", [result.HCompound(),result.OutLineHCompound()])):
+        if layer=="HIDDEN" and not hidden:
+            groups[layer]=[]
+            continue
         edges = []
         for compound in compounds:
             if compound.IsNull():
@@ -258,6 +295,8 @@ def view_edges(solid, direction, right):
         # front outline. Retain only hidden intervals not occupied by a visible curve.
         hidden = cq.Compound.makeCompound(groups["HIDDEN"]).cut(cq.Compound.makeCompound(groups["VIEW"]))
         groups["HIDDEN"] = [e for e in hidden.Edges() if e.Length() > 1e-7]
+    if clean_lines:
+        groups={role:visible_intervals(edges) for role,edges in groups.items()}
     return groups, cq.Compound.makeCompound(groups["VIEW"]).BoundingBox()
 
 
@@ -266,17 +305,25 @@ def put_edges(drawing, edges, layer, offset):
         drawing.add_shape(cq.Workplane("XY").newObject([e.translate(offset) for e in edges]), layer)
 
 
-def draw_views(drawing, shape, layers, section=None):
+def draw_views(drawing, shape, layers, section=None, *, isometric=False, profile_front=False):
     specs = [("front",(0,-1,0),(1,0,0)), ("top",(0,0,1),(1,0,0)), ("right",(1,0,0),(0,1,0))]
-    views = [(name,*view_edges(shape,n,x)) for name,n,x in specs]
+    views = [(name,*view_edges(shape,n,x,clean_lines=isometric)) for name,n,x in specs]
     front,top = views[0][2],views[1][2]
-    pad = max(12., .20*max(front.xlen,front.ylen))
+    # A dimensioned through-profile also has slot datums on its right edge.
+    # Reserve a full annotation column between that outline and its edge view.
+    span=max(front.xlen,front.ylen)
+    gap_fraction=.20
+    if isometric:
+        span=max(span,top.ylen)
+        gap_fraction=.90 if profile_front else .48
+    pad=max(12.,gap_fraction*span)
     placed=[]
     for name, groups, box in views:
         x = front.xlen+pad if name=="right" else 0.
         y = front.ylen+pad if name=="top" else 0.
-        for role,edges in groups.items():
-            put_edges(drawing,edges,layers[role],(x-box.xmin,y-box.ymin,0))
+        if not (profile_front and name=="front"):
+            for role,edges in groups.items():
+                put_edges(drawing,edges,layers[role],(x-box.xmin,y-box.ymin,0))
         placed.append({"view":name,"origin_mm":[x,y],"size_mm":[box.xlen,box.ylen],
                        "visible_edges":len(groups["VIEW"]),"hidden_edges":len(groups["HIDDEN"])})
     if section is not None:
@@ -309,6 +356,19 @@ def draw_views(drawing, shape, layers, section=None):
                        "axis":axis,"coordinate_mm":coordinate,"basis":section["basis"],
                        "offset_from_min_mm":coordinate-getattr(bb,axis+"min"),
                        "section_faces":len(faces),"area_mm2":sum(f.Area() for f in faces)})
+    if isometric:
+        direction, right = (1,-1,1), (1,1,0)
+        groups,box=view_edges(shape,direction,right,hidden=False,clean_lines=True)
+        # Three views leave the upper right open. An additional section already
+        # occupies that cell, so put the overview just to its right instead.
+        x=front.xlen+pad
+        y=front.ylen+pad
+        if section is not None:
+            x+=max(views[2][2].xlen,placed[-1]["size_mm"][0])+pad
+        put_edges(drawing,groups["VIEW"],layers["ISO"],(x-box.xmin,y-box.ymin,0))
+        placed.append({"view":"isometric","origin_mm":[x,y],"size_mm":[box.xlen,box.ylen],
+                       "visible_edges":len(groups["VIEW"]),"hidden_edges":0,
+                       "direction":list(direction),"x_axis":list(right),"scale":1})
     size=[max(row["origin_mm"][i]+row["size_mm"][i] for row in placed) for i in (0,1)]
     return {"views":placed,"size_mm":size,"basis":"沿源装配坐标作第三角法正交投影，剖视按指定位置求精确平面交集。"}
 
@@ -369,6 +429,7 @@ def inventory(step_path):
 
 def draw_part(drawing, spec, selected, layers):
     method=spec.get("method")
+    category=part_category(spec)
     body=selected[0]
     if any(not s.isValid() or s.Volume()<=0 for s in selected):
         raise ValueError("选定实体未通过几何有效性检查。")
@@ -378,6 +439,12 @@ def draw_part(drawing, spec, selected, layers):
     if method in ("views","section"):
         if method=="section" and not spec.get("section"):
             raise ValueError("请提供已确认的剖切轴、坐标及依据。")
+        if category=="pallet" and rotations is not None:
+            raise ValueError("栈板整托按装配坐标合并选中的木件，不能把板件或脚墩旋转归并为代表件。")
+        if category=="epe" and rotations is None and len(selected)>1:
+            if not str(spec.get("group_basis") or "").strip():
+                raise ValueError("每种珍珠棉单独出图。若为相同实例，请记录 group_basis 及各件与代表件的朝向。")
+            rotations=[0]*len(selected)
         residuals=[]
         if rotations is not None:
             if (not isinstance(rotations,list) or len(rotations)!=len(selected) or not rotations or
@@ -392,7 +459,8 @@ def draw_part(drawing, spec, selected, layers):
                     raise ValueError("按指定刚体旋转和平移后，实例与代表件的实体不一致，须分图。")
                 residuals.append(delta)
         assembly=body if len(selected)==1 or rotations is not None else cq.Compound.makeCompound(selected)
-        info=draw_views(drawing,assembly,layers,spec.get("section") if method=="section" else None)
+        info=draw_views(drawing,assembly,layers,spec.get("section") if method=="section" else None,
+                        isometric=category in ("pallet","epe"))
         if rotations is not None:
             info.update(representative_rotations_z_deg=rotations,instance_residuals_mm3=residuals)
         info["pieces_per_instance"]=1
@@ -409,6 +477,17 @@ def draw_part(drawing, spec, selected, layers):
     if method=="profile":
         profile,info=constant_profile(body,spec)
         info["size_mm"]=info["blank_size_mm"]=write_profile(drawing,profile,layers["CUT"])
+        if category=="epe":
+            # Reuse the verified cutting outline as the front projection. The same
+            # 2-D coordinates still identify every old slot, hole and machining path.
+            face_plane=cq.Plane((0,0,0),xDir=info["profile_x_axis"],normal=info["profile_normal"])
+            oriented=face_plane.toLocalCoords(body).rotate((0,0,0),(1,0,0),90)
+            projections=draw_views(drawing,oriented,layers,isometric=True,profile_front=True)
+            front=projections["views"][0]
+            if max(abs(a-b) for a,b in zip(front["size_mm"],info["blank_size_mm"]))>1e-4:
+                raise ValueError("珍珠棉加工轮廓与主视图的边界不符。")
+            info.update(views=projections["views"],profile_front=True,
+                        formed_size_mm=[*info["blank_size_mm"],info["thickness_mm"]])
         info.update(pieces_per_instance=1,basis="从真实实体取外轮廓及内孔，按实测厚度拉伸并与原体作双向布尔差核对。")
         return info
     box=recognize_box(body)
@@ -457,6 +536,11 @@ def prepare_geometry(step_path, job, out_dxf):
     drawing.document.linetypes.new("VIEW_HIDDEN",dxfattribs={"description":"Hidden edge","pattern":[6,4,-2]})
     parts,used,ids=[],set(),set()
     skipped=[]
+    pallet_groups = [set(row["solid_indices"]) for row in specs
+                     if isinstance(row,dict) and row.get("role")=="packaging"
+                     and not row.get("assembly_reference") and part_category(row)=="pallet"
+                     and isinstance(row.get("solid_indices"),list)
+                     and all(type(i) is int for i in row["solid_indices"])]
     # Older jobs sometimes included an unflagged assembly projection alongside
     # the individual manufactured components drawn from the same solids.
     detail_indices=set()
@@ -485,7 +569,12 @@ def prepare_geometry(step_path, job, out_dxf):
         overview=spec.get("assembly_reference",False)
         if type(overview) is not bool:
             raise ValueError("assembly_reference 须为 true 或 false。")
-        if (role=="packaging" and spec.get("method")=="views" and len(indices)>1
+        category=part_category(spec)
+        if (role=="packaging" and category!="pallet" and not overview
+                and any(set(indices)<=members for members in pallet_groups)):
+            skipped.append({"id":pid,"name":spec.get("name",pid),"source_solids":indices,"reason":"part_of_pallet"})
+            continue
+        if (role=="packaging" and category not in ("pallet","epe") and spec.get("method")=="views" and len(indices)>1
                 and spec.get("representative_rotations_z_deg") is None and detail_indices.intersection(indices)):
             overview=True
         if role!="packaging" or overview:
@@ -497,6 +586,12 @@ def prepare_geometry(step_path, job, out_dxf):
         used.update(indices)
         prefix=f"P{n}"
         layers={role:f"{prefix}_{role}" for role in ("CUT","FOLD","VIEW","HIDDEN","SECTION","NOTES")}
+        if category in ("epe","pallet"):
+            layers["ISO"]=f"{prefix}_ISO"
+        if category=="pallet" and spec.get("method")!="section":
+            spec={**spec,"method":"views"}
+        if category=="epe" and spec.get("method") not in ("profile","views","section"):
+            raise ValueError(f"{pid} 的珍珠棉须选择 views、section 或等截面下料 profile。")
         for role,layer in layers.items():
             style="VIEW_HIDDEN" if role=="HIDDEN" else "CONTINUOUS"
             drawing.add_layer(layer,color={"HIDDEN":8,"FOLD":1}.get(role,7),linetype=style)
@@ -519,6 +614,7 @@ def prepare_geometry(step_path, job, out_dxf):
         if quantity!=default_count and not spec.get("quantity_basis"):
             warnings.append(f"填报数量 {quantity} 与选中实体按模板计数 {default_count} 不同，请复核每套用量。")
         info.update(id=pid,kind=method,method=method,layer_prefix=prefix,layers=layers,
+                    part_category=category,
                     source_solids=indices,solid=indices[0],name=spec.get("name",pid),
                     material=spec.get("material",""),quantity=quantity,notes=spec.get("notes",""),
                     origin_mm=[0.,0.],geometry_basis=info["basis"],warnings=warnings)

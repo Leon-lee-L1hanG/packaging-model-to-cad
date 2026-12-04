@@ -18,6 +18,7 @@ from drafting_linework import prepare_paths
 from drafting_features import aligned_endpoint, arc_angle, axis_key, check_point, derived, snap_points
 from drafting_openings import internal_openings, opening_dimensions
 from dimension_witness import outer_witness_anchor
+from part_categories import part_category
 from sheet_frames import reframe_sheets
 from flute_marks import add_flute_mark
 from title_logo import add_title_logo
@@ -358,7 +359,7 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
     for s in specs:
         if "view" in s:
             target=next((v for v in views if v["view"]==s["view"]),None)
-            if target is None or s["type"] not in ("x","y"):
+            if target is None or target["view"]=="isometric" or s["type"] not in ("x","y"):
                 raise ValueError("视图局部线性标注须指定本件已有的视图名称和 x/y 类型。")
             x,y=target["origin_mm"]
             w,height=target["size_mm"]
@@ -386,6 +387,8 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
             raise ValueError(f"不支持的原生尺寸类型 {s['type']}")
         if s["type"] in ("x","y","aligned") and "view_bounds" not in s:
             for v in views:
+                if v["view"]=="isometric":
+                    continue
                 x,y=v["origin_mm"]
                 w,height=v["size_mm"]
                 if all(x-1.e-5<=s[p][0]<=x+w+1.e-5 and y-1.e-5<=s[p][1]<=y+height+1.e-5
@@ -402,6 +405,12 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
         x0,y0,x1,y1=ext.extmin.x,ext.extmin.y,ext.extmax.x,ext.extmax.y
         overall=[dict(type="x",p1=(x0,y0),p2=(x1,y0),feature="overall_width"),
                  dict(type="y",p1=(x1,y0),p2=(x1,y1),feature="overall_height")]
+        if views:
+            front=next(v for v in views if v["view"]=="front")
+            for s in (*candidates,*overall):
+                if s["type"] in ("x","y") and "view_bounds" not in s:
+                    s["view_bounds"]=[[x0,y0,0],[x1,y1,0]]
+                    s["view_gap"]=view_gap(s["type"],front,views)
     seen={axis_key(s) for s in overall}
     specs=[]
     for s in candidates:
@@ -542,7 +551,18 @@ def projection_dimensions(part, geometry, names):
               "right":[(0,"bottom","depth")],
               "section":[(0,"bottom","width"),(1,"right","height")],
               "top":[] if "right" in view_names else [(1,"right","depth")]}.get(name,[])
+        if part.get("part_category")=="pallet":
+            if name=="front":
+                axes=[(0,"bottom","width")]
+            elif name=="right":
+                # Keep the pallet's overall height on the outside of its large
+                # right view; the corridor remains open for fork clearances.
+                axes=[(0,"bottom","depth"),(1,"right","height")]
         if not axes:
+            continue
+        if part.get("profile_front") and name=="front":
+            # The real machining outline supplies both front dimensions and
+            # any hole/slot features using the owner's original local datums.
             continue
         x,y=view["origin_mm"]
         w,h=view["size_mm"]
@@ -594,7 +614,7 @@ def projection_dimensions(part, geometry, names):
 
 def sheet_notes(part, spec, method, ext):
     flat = method not in ("views","projection","section")
-    formed = spec.get("formed_size_mm") or part.get("outside_mm")
+    formed = spec.get("formed_size_mm") or part.get("formed_size_mm") or part.get("outside_mm")
     if not formed and not flat:
         views = {v["view"]:v["size_mm"] for v in part.get("views",[]) if "size_mm" in v}
         if "front" in views and "top" in views:
@@ -609,7 +629,7 @@ def sheet_notes(part, spec, method, ext):
         else:
             tag = "平面轮廓"
         values.append(tag + " " + size_text(size))
-    else:
+    elif not any(view.get("view")=="isometric" for view in part.get("views",[])):
         values.append("正交视图" if method in ("views","projection") else "截面参考")
     stock=spec.get("machine_size_mm",part.get("machine_size_mm"))
     layout=spec.get("machine_layout",part.get("machine_layout"))
@@ -746,6 +766,8 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             if spec.get("auto_feature_dimensions",True):
                 folds=[e for e in drawn if e.dxf.layer==names.get("FOLD")]
                 features=opening_dimensions(openings,folds)+derived(drawn,names.get("CUT"),names.get("FOLD"),ext)
+            if part.get("profile_front"):
+                features.extend(projection_dimensions(part,drawn,names))
         else:
             features = projection_dimensions(part,drawn,names)
         part_warnings = as_lines(part.get("warnings"))
@@ -758,7 +780,8 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             if "origin_mm" in view and "size_mm" in view and not groups.get("NOTES"):
                 vx,vy=view["origin_mm"]; vw,vh=view["size_mm"]
                 labelname=view.get("view") or view.get("name","")
-                labelname={"FRONT":"主视","TOP":"俯视","RIGHT":"右视","SECTION":"剖视"}.get(labelname.upper(),labelname)
+                labelname={"FRONT":"主视","TOP":"俯视","RIGHT":"右视","SECTION":"剖视",
+                           "ISOMETRIC":"轴测总视图"}.get(labelname.upper(),labelname)
                 if labelname=="剖视" and "offset_from_min_mm" in view:
                     datum={"x":"左端","y":"前端","z":"底面"}[view["axis"]]
                     labelname=f"剖视（距{datum} {fmt(view['offset_from_min_mm'])} mm）"
@@ -770,8 +793,9 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
         dim_h=1.55*h
         gaps=[v["view_gap"] for v in features if v.get("view_gap") is not None]
         height_cap=math.inf
+        dimension_geometry=[e for e in drawn if e.dxf.layer!=names.get("ISO")]
         for attempt in range(12):
-            dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),drawn,ext,dim_h,flat,features,openings,part.get("views",[]))
+            dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),dimension_geometry,ext,dim_h,flat,features,openings,part.get("views",[]))
             collisions=label_overlap(dims)
             line_conflicts=dimension_line_collisions(dims,drawn,dim_h)
             warnings=list(part_warnings)
@@ -808,7 +832,8 @@ def draft_sheets(geometry_dxf, geometry_report, job, out_dxf):
             "line_spacing_style":2,"line_spacing_factor":1.0})
         title=draw_frame(space,x,width,height,bool(job.get("title_labels",True)),title_values,
                          len(sheets)+1,len(report["parts"]))
-        sheets.append({"id":key,"method":method,"source_solids":part.get("source_solids",[]),
+        sheets.append({"id":key,"method":method,"part_category":part_category({**part, **spec}),
+            "source_solids":part.get("source_solids",[]),
             "frame_mm":[x,0,x+width,height],"title_mm":title,"translation_mm":[dx,dy],
             "dimension_values_mm":[d.get_measurement() for d in dims],"node_check":checks,
             "dimension_sources":sources,"dimension_placements":placements,"flute_mark":mark_report,
