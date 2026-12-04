@@ -2,7 +2,11 @@
 
 ## 安装和使用
 
-在豆包「工作」任务中先发这句话。已装旧版时同样使用豆包专用 ZIP 更新。
+团队内可直接转发 `packaging-model-to-cad-doubao.zip`。同事把这个小包附在豆包「工作」任务里，发下面这句话即可同时安装和看样。
+
+> 请安装或更新附件中的 packaging-model-to-cad 技能，把随包的预制 DWG 样图发回这里。
+
+只想查看样图也可以解压直接打开 `examples/fixture.dwg` 或 `examples/fixture.dxf`。未收到团队转发包时，也可用下面的 GitHub 链接。
 
 > 请从 https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip 下载或更新 packaging-model-to-cad 技能。
 
@@ -20,8 +24,14 @@
 
 ## 执行流程
 
-1. 在实际执行命令的电脑取得本次附件，使用 Python 3.11 或以上及 `requirements.txt` 所列的 CAD 库。本地 ICS 运行 `python scripts/draw.py prepare-attachment "<原始模型.ics>" "<新工作目录>"`，CAXA 在后台导出 STEP，程序同时返回清单。已有 STEP 时运行 `python scripts/draw.py inspect "<收到的模型.step>"`。
+1. 取得本次原始附件。先运行 `python scripts/runtime.py status` 核对当前执行环境支持的输入和输出；具备本次格式所需组件后，运行 `python scripts/runtime.py ensure`。后续命令都用其返回的 `python` 路径。本地 ICS 运行 `python scripts/draw.py prepare-attachment "<原始模型.ics>" "<新工作目录>"`，CAXA 导出 STEP 后返回实体清单。已有 STEP 时运行 `python scripts/draw.py inspect "<收到的模型.step>"`。
 2. 对照对话、模型与实测清单，由 Agent 在任务内准备 `job.json`，写入本次 `step_sha256`，复用该次 STEP。只有选件或下料方式存在实际歧义时才向用户补问。[作业单字段](job.md) · [制图规则](drawing-conventions.md)
 3. DWG 运行 `python scripts/draw.py build "<本单的STEP>" "<本单job.json>" "<成果目录>/模型名_打样图.dwg"`，默认自动查找写入程序，也可通过 `--acad` 或 `--oda` 指定。DXF 运行 `python scripts/doubao_step.py "<本单的STEP>" "<本单job.json>" "<成果目录>"`。读取成功结果中的 `drawing`，将该文件通过豆包的成果工具附回任务；若界面以 ZIP 回传则在 ZIP 内包含实际 CAD。
 
 若任务无法读取原始附件、安装所缺依赖或附回文件，告知用户具体受限的步骤。验收时打开下载的 DXF，抽查一个外形尺寸和一个孔槽或折位，并确认所画分件、图幅数与本次模型相符。
+
+## 多位同事共用依赖
+
+只在实际出图的执行环境准备依赖。`status` 可离线检查，`ensure` 复用现有环境或在当前用户目录安装。再次使用技能时仍可复用该目录；临时云任务能否跨任务复用取决于宿主是否保留磁盘。
+
+在一台联网机器运行 `python scripts/runtime.py wheels <共享目录>`，把包含 `.whl` 的目录转给相同操作系统、架构和 Python 小版本的同事。在目标机器运行 `python scripts/runtime.py ensure --wheelhouse <解压后的whl目录>`，即可离线准备 CAD 依赖。有 Python 3.12 x64 的 Windows 同事也可使用团队预制离线包的双击入口。CAXA 和 DWG 写入程序使用各自设备上已有的授权安装。

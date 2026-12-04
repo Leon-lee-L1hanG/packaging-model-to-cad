@@ -628,7 +628,15 @@ def sheet_notes(part, spec, method, ext):
             tag = "工艺展开" if part.get("template_confirmed") and part.get("compensation_recorded") else "名义展开"
         else:
             tag = "平面轮廓"
-        values.append(tag + " " + size_text(size))
+        if method=="sleeve" and "seam_side" in part:
+            side = "左" if part["seam_side"]=="left" else "右"
+            construction = "两片接" if part["pieces_per_instance"]==2 else "一片成型"
+            values.insert(0,"单片"+tag+" "+size_text(size))
+            values.append(f"{construction}，每片{side}钉条")
+            if part.get("stock_warning"):
+                values.append(part["stock_warning"])
+        else:
+            values.append(tag + " " + size_text(size))
     elif not any(view.get("view")=="isometric" for view in part.get("views",[])):
         values.append("正交视图" if method in ("views","projection") else "截面参考")
     stock=spec.get("machine_size_mm",part.get("machine_size_mm"))
@@ -649,8 +657,11 @@ def sheet_notes(part, spec, method, ext):
     qty = part.get("quantity",spec.get("quantity"))
     name = spec.get("name") or part.get("name") or part["id"]
     notes = as_lines(spec.get("notes", part.get("notes")))
+    quantity_text = str(qty) if qty is not None else "待填写"
+    if method=="sleeve" and part.get("seam_side"):
+        quantity_text += " 片/套"
     return ["品名："+name, "规格："+values[0], *values[1:], "材质："+material,
-            "数量："+(str(qty) if qty is not None else "待填写"), "备注："+"\n".join(notes)]
+            "数量："+quantity_text, "备注："+"\n".join(notes)]
 
 
 def label_overlap(dimensions):
@@ -714,9 +725,11 @@ def draft_sheets_with_readback(source, geometry_report, job, out_dxf):
     doc = ezdxf.new("R2013")
     doc.units = 4
     doc.header["$MEASUREMENT"]=1
-    doc.styles.new("SHEET_TEXT", dxfattribs={"font":"simsun.ttc"})
-    dim_font = doc.styles.new("SHEET_DIM_TEXT", dxfattribs={"font":"simsun.ttc", "width":.667})
-    dim_font.set_extended_font_data("宋体")
+    for name, width in (("SHEET_TEXT", 1.), ("SHEET_DIM_TEXT", .667)):
+        style = doc.styles.new(name, dxfattribs={"font":"simsun.ttc", "width":width})
+        # The reference DWG uses Windows GB2312_CHARSET (134) and VARIABLE_PITCH (2).
+        # ezdxf's default set_extended_font_data() writes a western charset (34).
+        style.set_xdata("ACAD", [(1000, "宋体"), (1071, (134 << 8) | 2)])
     doc.linetypes.new("SHEET_DASH",dxfattribs={"description":"Dashed","pattern":[4,2.8,-1.2]})
     for name, aci in [("FRAME",7),("TITLE_VALUES",7),("DIM",1),("INFO",7)]:
         doc.layers.new(name,dxfattribs={"color":aci})

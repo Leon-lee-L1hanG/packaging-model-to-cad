@@ -2,3 +2,4 @@
 *.step binary
 *.stp binary
 *.dwg binary
+*.dxf binary

@@ -7,12 +7,16 @@
 | method | 用途 | 应提供的依据 |
 | --- | --- | --- |
 | profile | 等截面平板、开槽刀卡、含通孔的衬板 | 程序从实体提取截面并核对反拉伸。需要指定观察面或材料方向时，提供装配坐标中的三维方向 `profile_normal` 和 `profile_x_axis`。盲孔、阶梯等不同深度结构宜用剖视。 |
-| sleeve | 两片拼成的等厚矩形围框 | 在 `process` 给出 `seam_mm`。两方向压线跨度用 `panel_spans_mm` 或 `panel_adjust_mm`，片高用 `height_mm` 或 `height_adjust_mm`。缺补偿数据按名义中面处理，标为待核。每个围框默认两片。 |
+| sleeve | 等厚矩形围框，整片或两片接 | 在 `process` 给出 `seam_mm`。两方向压线跨度用 `panel_spans_mm` 或 `panel_adjust_mm`，片高用 `height_mm` 或 `height_adjust_mm`。缺补偿数据按名义中面处理，标为待核。程序按整张下料尺寸决定拆片。 |
 | cap | 等厚矩形盖，带四条开口槽 | 给 `process.slot_mm`、两方向压线跨度、`flap_mm` 或 `flap_adjust_mm`。折边形式与模板相符才选用。每个盖默认一片。 |
 | views | 成型件或组件的第三角法正投影 | 使用装配坐标。多实体选择会给出一套组件的主、俯、右视图。可见边与隐藏边分层。 |
 | section | 三视图并附准确平面截面 | 给 `section.axis`（x/y/z）、装配坐标 `coordinate_mm`、选择理由 `basis` 和 `confirmed: true`。剖切线应穿过待说明的腔、台阶或盲槽。 |
 
 作业单只需列出本次制造的包装分件。已有作业单中的产品、总装和模型对照行可以分别用 `role: "product"`、`"assembly"`、`"reference"` 保留来源；程序在报告内记录这些行，成品 CAD 和机用文件只包含经过选择的制造件。旧行的 `"assembly_reference":true` 也表示排除总装。多个实体组成的位置总览若以 `views` 与已单列制造件重复，程序按总装排除。配套珍珠棉等实际生产件使用 `role: "packaging"`，保留说明加工结构所需的局部视图或剖面。两个生产件重复使用同一实体时会提示核查。
+
+矩形围框的两种生产面板跨度记为 A、B，采用补偿后的实际值。整张展开长为 `seam_mm + 2 × (A + B)`，宽为生产片高。长 > 2500 mm 或宽 > 1700 mm 就拆两片；均未超过时默认一片，刚好等于界限不触发。工单明确指定两片时可用 `process.pieces_per_instance: 2`。钉条默认在左，对应 `process.seam_side: "left"`；只有工单明确要求右钉条时才填 `"right"`。
+
+两片接时，每片下料长为 `seam_mm + A + B`，片高不变，两个钉条分别属于各自的片。相同半片共用一张图及一份刀路，每套按实际下料片数计；例如一个围框两片接，数量为 2。只有几何、孔位和加工工艺均相同的片才能共图。报告中 `one_piece_size_mm` 是判断阈值用的整张尺寸，`blank_size_mm` 为实际单片下料尺寸。拆片后单片按当前楞向仍超限时，查看 `stock_warning` 核对可用板幅。
 
 围框和盖的绝对跨度与调整量按同一对面板顺序给出，两者择一。依据当前模型核对程序报告中的 `outside_mm`、`midplane_mm`、`applied_panel_spans_mm` 及实际尺寸。工艺有来源时，把来源写入 `process.basis` 并用 `confirmed` 表示该来源是否已确认。填写每套实际用量，订单套数另记。工程师另给上机尺寸时，把两轴毫米数写入分件的 `machine_size_mm` 数组，原文的拼版标记可放入 `machine_layout`（如 `"1:2"`）。这两项随同一 MTEXT 显示，几何仍为单件 1:1。共模件须注明配对关系，可按原始排版实测组合外包。
 

@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 import re
 
-import ezdxf
 from title_logo import BLOCK_NAME, logo_signature
 
 
@@ -76,6 +75,19 @@ def _convert(source, suffix, stage, acad, oda):
     return target
 
 
+def _text_style(doc, name):
+    style = doc.styles.get(name)
+    family, italic, bold = style.get_extended_font_data()
+    ext = style.get_xdata("ACAD") if style.has_xdata("ACAD") else ()
+    flags = next((tag.value for tag in ext if tag.code == 1071), None)
+    font_file = Path(style.dxf.font).name.casefold()
+    # AutoCAD may serialize the SimSun face of simsun.ttc as SimSun.ttf.
+    if family in ("宋体", "SimSun") and font_file in ("simsun.ttc", "simsun.ttf"):
+        font_file = "simsun"
+        family = "SimSun"
+    return name.upper(), round(style.dxf.width, 5), family, italic, bold, font_file, flags
+
+
 def displayed_dimension(doc, dimension):
     """Read the actual anonymous block, including the filled arrow inserts."""
     leaves = []
@@ -110,15 +122,8 @@ def displayed_dimension(doc, dimension):
                     content = item.plain_text()
                     anchor = item.get_placement()[1] if kind == "TEXT" else item.dxf.insert
                     position = tuple(round(float(v), 5) for v in anchor)
-                    font = doc.styles.get(item.dxf.style)
                     height = item.dxf.height if kind == "TEXT" else item.dxf.char_height
-                    family, italic, bold = font.get_extended_font_data()
-                    font_file = Path(font.dxf.font).name.casefold()
-                    # AutoCAD serializes the SimSun face of simsun.ttc as SimSun.ttf.
-                    if family in ("宋体", "SimSun") and font_file in ("simsun.ttc", "simsun.ttf"):
-                        font_file = "simsun"
-                    lettering = (font.dxf.name.upper(), round(height,5), round(font.dxf.width,5),
-                                 family, italic, bold, font_file)
+                    lettering = (round(height, 5), _text_style(doc, item.dxf.style))
                 leaves.append((kind, color, content, position, lettering))
 
     block = dimension.get_geometry_block()
@@ -131,6 +136,8 @@ def displayed_dimension(doc, dimension):
 
 
 def _signature(path, *, with_paper=False):
+    import ezdxf
+
     doc = ezdxf.readfile(path)
     if doc.units != 4 or doc.audit().errors:
         raise ValueError("回读需要毫米单位和有效的 DXF 结构。")
@@ -165,11 +172,11 @@ def _signature(path, *, with_paper=False):
             # CAD font metrics may change it when reopening. Compare its controlling
             # justification point (group 11), both points on FIT/ALIGNED text.
             alignment, point, end = ent.get_placement()
-            spec = (alignment.name, vec(point), vec(end) if end is not None else (), ent.plain_text(),
+            spec = (alignment.name, vec(point), vec(end) if end is not None else (), ent.plain_text(), _text_style(doc, d.style),
                     round(d.height,5), round(d.rotation % 360,5), d.get("tag","") if kind=="ATTDEF" else "")
         elif kind == "MTEXT":
             spec = (vec(d.insert), ent.plain_text(), round(d.char_height,5), d.attachment_point,
-                    d.style.casefold(), round(d.width or 0.,5), round(d.line_spacing_factor,5),
+                    _text_style(doc, d.style), round(d.width or 0.,5), round(d.line_spacing_factor,5),
                     d.line_spacing_style, vec(ent.get_text_direction().normalize()))
         elif kind == "SPLINE":
             spec = (d.degree,tuple(vec(p) for p in ent.control_points),tuple(vec(p) for p in ent.fit_points),
@@ -206,14 +213,27 @@ def _registered_core_console():
     return None
 
 
+def installed_converters():
+    acad = os.getenv("ACCORECONSOLE") or shutil.which("accoreconsole")
+    oda = os.getenv("ODA_FILE_CONVERTER") or shutil.which("ODAFileConverter")
+    if acad or oda:
+        return acad, oda
+    acad = _registered_core_console()
+    if not acad and os.name == "nt" and os.environ.get("ProgramFiles"):
+        root = Path(os.environ["ProgramFiles"])
+        for vendor in ("ODA", "Open Design Alliance"):
+            candidates = sorted((root/vendor).glob("ODAFileConverter*/ODAFileConverter.exe"), reverse=True)
+            if candidates:
+                oda = str(candidates[0])
+                break
+    return acad, oda
+
+
 def write_dwg(dxf, dwg, acad=None, oda=None):
     if acad and oda:
         raise ValueError("请选择一个 DWG 转换器。")
     if not (acad or oda):
-        acad = os.getenv("ACCORECONSOLE") or shutil.which("accoreconsole")
-        oda = os.getenv("ODA_FILE_CONVERTER") or shutil.which("ODAFileConverter")
-        if not (acad or oda):
-            acad = _registered_core_console()
+        acad, oda = installed_converters()
     if acad and Path(acad).is_file():
         acad = str(Path(acad).resolve())
     if oda and Path(oda).is_file():

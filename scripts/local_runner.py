@@ -3,46 +3,17 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from draw import build, export_ics, publish, require_new, step_input
+from dwg_io import installed_converters
+from runtime import ensure
 
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def ready(python):
-    probe = ("import sys,cadquery,ezdxf;from importlib.metadata import version;"
-             "from pathlib import Path;"
-             "req=Path(sys.argv[1]).read_text(encoding='utf8').splitlines();"
-             "sys.exit(any(version(k)!=v for k,v in (r.split('==') for r in req if r.strip())))")
-    return python.is_file() and subprocess.run(
-        [str(python), "-c", probe, str(ROOT / "requirements.txt")],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-
-
-def runtime():
-    current = Path(sys.executable)
-    if ready(current):
-        return current
-    user_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local/share")
-    environment = user_dir / "packaging-model-to-cad" / f"runtime-py{sys.version_info.major}{sys.version_info.minor}"
-    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    if ready(python):
-        return python
-    print(f"首次运行需要安装 requirements.txt 中的 CAD 库至\n{environment}")
-    if input("允许联网安装到此用户目录？[y/N] ").strip().lower() != "y":
-        return None
-    if not python.is_file():
-        subprocess.run([str(current), "-m", "venv", str(environment)], check=True)
-    subprocess.run([str(python), "-m", "pip", "install", "-r", str(ROOT/"requirements.txt")], check=True)
-    if not ready(python):
-        raise RuntimeError("依赖安装后仍无法载入 CAD 库。请核对上方安装日志与 Python 位数。")
-    return python
 
 
 def prepare(source, target):
@@ -104,7 +75,7 @@ def generate(step, job_text, target, paths=None, acad=None, oda=None):
                                      machine_paths=paths, acad=acad, oda=oda))
 
 
-def wizard():
+def wizard(initial_action=None):
     from tkinter import Tk, TclError, filedialog
 
     root = Tk()
@@ -123,10 +94,25 @@ def wizard():
 
     try:
         while True:
-            print("\n1  选择自己的模型，生成发给豆包的材料清单\n2  使用豆包给出的作业单出图\n3  用内置样例试出图\n0  退出")
-            action = input("选择：").strip()
+            print("\n1  选择自己的模型，生成发给豆包的材料清单\n2  使用豆包给出的作业单出图\n3  用内置样例重新出图\n4  打开已生成的示例 DWG（无需安装 CAD 依赖）\n0  退出")
+            action = initial_action or input("选择：").strip()
+            initial_action = None
             try:
                 if action == "0":
+                    return
+                if action == "4":
+                    sample = ROOT / "examples/fixture.dwg"
+                    print(sample)
+                    if os.name == "nt":
+                        os.startfile(sample)
+                    continue
+                if action not in ("1", "2", "3"):
+                    continue
+                engine = ensure()
+                if engine != Path(sys.executable):
+                    code = subprocess.run([str(engine), "-X", "utf8", str(Path(__file__).resolve()), action]).returncode
+                    if code:
+                        raise RuntimeError(f"出图程序返回 {code}。")
                     return
                 if action == "1":
                     source = choose(title="选择模型", filetypes=[("STEP 或 CAXA", "*.step *.stp *.ics")])
@@ -150,9 +136,7 @@ def wizard():
                 target = save(title="保存工程图（新文件）", defaultextension=".dxf", initialfile=step.stem+"_打样",
                               filetypes=[("DXF", "*.dxf"), ("DWG", "*.dwg")])
                 acad = oda = None
-                if target.suffix.lower() == ".dwg" and not (
-                        os.getenv("ACCORECONSOLE") or os.getenv("ODA_FILE_CONVERTER")
-                        or shutil.which("accoreconsole") or shutil.which("ODAFileConverter")):
+                if target.suffix.lower() == ".dwg" and not any(installed_converters()):
                     engine = choose(title="选择已安装的 AutoCAD 或 ODA 转换程序", filetypes=[
                         ("DWG 转换程序", "accoreconsole.exe ODAFileConverter.exe")])
                     if engine.name.lower() == "accoreconsole.exe":
@@ -177,11 +161,7 @@ def wizard():
 
 if __name__ == "__main__":
     try:
-        engine = runtime()
-        if engine == Path(sys.executable):
-            wizard()
-        elif engine:
-            sys.exit(subprocess.run([str(engine), "-X", "utf8", str(Path(__file__).resolve())]).returncode)
+        wizard(sys.argv[1] if len(sys.argv) == 2 else None)
     except (KeyboardInterrupt, EOFError):
         pass
     except (OSError, RuntimeError, ImportError, subprocess.SubprocessError) as exc:

@@ -297,7 +297,9 @@ def _export_part(source, model_groups, part, sheet, destination):
         _audit_style(readback,item,item.dxf.layer)
     if Counter(_geometry_key(e) for e in readback.modelspace())!=expected:
         raise ValueError("机用 DXF 回读路径、端点或曲线参数不一致。")
-    return {"id":part["id"], "name":part["name"], "file":destination.name, "quantity":part["quantity"],
+    sleeve = {key:part[key] for key in ("pieces_per_instance","seam_side","stock_warning")
+              if part["method"]=="sleeve" and key in part}
+    return {"id":part["id"], "name":part["name"], "file":destination.name, "quantity":part["quantity"], **sleeve,
             "sha256":hashlib.sha256(destination.read_bytes()).hexdigest(), "blank_size_mm":part["blank_size_mm"],
             "entities":dict(Counter(role for role,_ in entities)), **checks}
 

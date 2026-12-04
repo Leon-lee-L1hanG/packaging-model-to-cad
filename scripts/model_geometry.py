@@ -172,6 +172,11 @@ def adjusted(options, absolute, correction, original):
     return resolved, key in options
 
 
+def sleeve_exceeds_sheet(length, width):
+    # Ignore only STEP roundoff at the nominal millimetre boundary.
+    return length > 2500. + 1e-7 or width > 1700. + 1e-7
+
+
 def blank(box, options):
     a, b = box["midplane_mm"]
     h = box["outside_mm"][2]
@@ -182,13 +187,31 @@ def blank(box, options):
     if box["kind"] == "sleeve":
         (h,), height_known = adjusted(options,"height_mm","height_adjust_mm",[h])
         seam = design_parameter(options, "seam_mm")
-        w = seam+a+b
-        nodes = [0,seam,seam+a,w]
+        full_length = seam + 2 * (a+b)
+        required = 2 if sleeve_exceeds_sheet(full_length,h) else 1
+        pieces = options.get("pieces_per_instance", required)
+        if type(pieces) is not int or pieces not in (1,2):
+            raise ValueError("围框 process.pieces_per_instance 应为 1 或 2。")
+        if pieces < required:
+            raise ValueError("围框整张生产展开超过 2500 × 1700 mm 的拆片阈值，请按两片接出图。")
+        side = options.get("seam_side","left")
+        if side not in ("left","right"):
+            raise ValueError("围框 process.seam_side 应为 left 或 right。")
+        spans = [seam, a, b] if pieces == 2 else [seam, a, b, a, b]
+        if side == "right":
+            spans.reverse()
+        nodes = [0.]
+        for span in spans:
+            nodes.append(nodes[-1]+span)
+        w = nodes[-1]
         points = [(x,0) for x in nodes]+[(x,h) for x in reversed(nodes)]
         fold = [((x,0),(x,h)) for x in nodes[1:-1]]
-        return points, fold, {**info,"blank_size_mm":[w,h],"pieces_per_instance":2,"seam_mm":seam,
+        return points, fold, {**info,"blank_size_mm":[w,h],"one_piece_size_mm":[full_length,h],
+                              "pieces_per_instance":pieces,"seam_mm":seam,"seam_side":side,
+                              "stock_warning":"单片按当前楞向仍超拆片阈值，请核对排料板幅。"
+                                              if sleeve_exceeds_sheet(w,h) else "",
                               "compensation_recorded":spans_known and height_known,
-                              "basis":"两片式矩形围框，接头按工艺表，压线间距以中面加所列调整量或确认尺寸生成。"}
+                              "basis":"按成型围框核对四面，用工艺压线跨度、片高及钉条宽度绘制单张下料。"}
     (f,), flap_known = adjusted(options,"flap_mm","flap_adjust_mm",[h-box["wall_mm"]/2])
     slot = design_parameter(options,"slot_mm", min(2*f, a, b))
     w, height = a+2*f,b+2*f
@@ -447,6 +470,10 @@ def draw_part(drawing, spec, selected, layers):
     process=spec.get("process",{})
     if not isinstance(process,dict):
         raise ValueError("process 必须是工艺参数对象。")
+    # Earlier job files explicitly identified this two-piece construction by
+    # its part name before pieces_per_instance was a process field.
+    if method=="sleeve" and spec.get("name")=="两片式围框" and "pieces_per_instance" not in process:
+        process={**process,"pieces_per_instance":2}
     points,folds,info=blank(box,process)
     write_blank(drawing,points,folds,layers)
     info["size_mm"]=info["blank_size_mm"]
@@ -563,6 +590,13 @@ def prepare_geometry_with_readback(step_path, job, out_dxf):
         if type(quantity) is not int or quantity<=0:
             raise ValueError(f"{pid} 的 quantity 必须是实际正整数件数。")
         warnings=[]
+        if method=="sleeve":
+            if quantity % info["pieces_per_instance"]:
+                raise ValueError(f"{pid} 的 quantity 应为每套实际下料片数，两片接用量须为每套围框数的两倍。")
+            if quantity!=default_count and not str(spec.get("quantity_basis") or "").strip():
+                raise ValueError(f"{pid} 选中的围框按分片实为每套 {default_count} 片；不同用量须给出 quantity_basis。")
+            if info["stock_warning"]:
+                warnings.append(info["stock_warning"])
         if folded and not(info["template_confirmed"] and info["compensation_recorded"]):
             warnings.append("纸箱展开仍属方案；请确认工艺来源、最终压线间距及侧舌或箱片高度。")
         if assembly:
