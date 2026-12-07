@@ -22,7 +22,9 @@
 
 只有 ICS 且当前仅能使用云电脑时，可在 CAXA 3D 中打开模型，另存或导出为 STEP，再发到原对话。手机和网页的独立云端任务需要接入具备原生 CAD 能力的设备或服务，才能直接完成 ICS → DWG。
 
-也可以写明只画哪些分件、每套数量、材料和已知加工条件。手机或电脑都通过工作任务上传附件并下载成果，实际计算在该任务的执行环境内完成。[技能管理](https://www.doubao.com/work/docs/zh-cn/articles/081010973544-skills) · [工作任务说明](https://www.doubao.com/work/docs/zh-cn/articles/047323472965-work-task-mode) · [成果下载](https://www.doubao.com/work/docs/zh-cn/articles/805094220666-faqs)
+可以指定分件、每套用量和已知材质。厂内生产换算在装有工艺配置的本地执行账户完成。请在该电脑编辑本地配置，勿将材料参数表上传豆包。云端未配置时，按件说明哪些图仍为尺寸核对稿。[配置与试算方法](production-sizes.md)
+
+手机或电脑都通过工作任务上传附件并下载成果，实际计算在该任务的执行环境内完成。[技能管理](https://www.doubao.com/work/docs/zh-cn/articles/081010973544-skills) · [工作任务说明](https://www.doubao.com/work/docs/zh-cn/articles/047323472965-work-task-mode) · [成果下载](https://www.doubao.com/work/docs/zh-cn/articles/805094220666-faqs)
 
 ## 执行流程
 

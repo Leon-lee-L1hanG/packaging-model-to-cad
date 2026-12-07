@@ -63,6 +63,8 @@ def batch(directory, destination):
             if row["source_sha256"] != result["source_sha256"] or (flat and row["flat_sha256"] != file_hash(flat)):
                 raise ValueError("输入在出图期间发生变化，请核对本单版次。")
             row["status"] = result["status"]
+            if result.get("production_status"):
+                row.update(production_status=result["production_status"],production_parts=result["production_parts"])
             if result.get("warnings"):
                 row["warnings"] = result["warnings"]
             if not result["drawing"]:

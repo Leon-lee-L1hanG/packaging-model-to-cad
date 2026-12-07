@@ -42,6 +42,36 @@ def old_drawing():
 
 
 class RowLayouts(unittest.TestCase):
+    def test_manufacturing_note_is_right_of_drawing_in_model_and_paper(self):
+        doc, sheets = old_drawing()
+        for sheet in sheets:
+            start = sheet["frame_mm"][0]
+            doc.modelspace().add_line((start+12,110), (start+280,110),
+                                      dxfattribs={"layer":sheet["id"]+"_VIEW"})
+            if sheet["id"] == "pallet":
+                from pallet_bom import unresolved_bom
+                table = unresolved_bom()
+                table["rows"] = [dict(table["rows"][0],item=i) for i in range(1,26)]
+                sheet["pallet_bom"] = table
+        for sheet in reframe_sheets(doc,sheets):
+            model_note = bbox.extents([doc.entitydb[sheet["note_block"]["handle"]]])
+            frame = sheet["frame_mm"]
+            figure = sheet["figure_bounds_mm"]
+            self.assertGreater(model_note.extmin.x,figure[2])
+            self.assertLess(model_note.extmax.x,frame[2])
+            self.assertAlmostEqual(model_note.center.y,(figure[1]+figure[3])/2)
+            self.assertGreater(model_note.extmin.y,sheet.get("bom_bounds_mm",sheet["title_mm"])[3])
+            layout = doc.layouts.get(sheet["paper_layout"]["name"])
+            note, = layout.query('MTEXT[layer=="INFO"]')
+            box = bbox.extents([note])
+            vp, = layout.query('VIEWPORT[layer=="SHEET_VIEWPORT"]')
+            self.assertGreater(box.extmin.x,vp.dxf.center.x+vp.dxf.width/2)
+            self.assertLess(box.extmax.x,287.)
+            self.assertAlmostEqual(box.center.y,vp.dxf.center.y)
+            self.assertGreater(box.extmin.y,40.)
+            if sheet["id"]=="pallet":
+                self.assertGreater(box.extmin.y,bbox.extents(layout.query('*[layer=="PALLET_BOM"]')).extmax.y)
+
     def test_native_numerals_fit_mixed_frames_and_actual_viewports(self):
         source = ezdxf.new()
         source.units = 4

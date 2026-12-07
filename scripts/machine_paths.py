@@ -181,7 +181,7 @@ def _check_paths(entities, part):
                     raise ValueError(f"{left.role}/{right.role} 路径存在中途穿越或异常接触。")
     cuts = [e for e in edges if e.role=="CUT"]
     folds = [e for e in edges if e.role=="FOLD"]
-    if not cuts or (part["method"] in ("sleeve","cap","native_carton") and not folds):
+    if not cuts or (part["method"] in ("sleeve","cap","carton_blank","native_carton") and not folds):
         raise ValueError("缺少外轮廓或该展开所需的压痕实体。")
     endpoints = sorted((p for e in cuts for p in e.ends),key=lambda p:p.X())
     for i,p in enumerate(endpoints):
@@ -345,11 +345,11 @@ def export_machine_paths(drawing_dxf, geometry_report, drawing_report, new_outpu
             if method in ("section","views"):
                 result["skipped"].append({"id":part["id"],"reason":"成型视图没有下料刀路"})
                 continue
-            if method not in ("profile","cap","sleeve","native_carton"):
+            if method not in ("profile","cap","sleeve","carton_blank","native_carton"):
                 raise ValueError(f"{part['id']}: 不支持该件的加工路径。")
             if method=="native_carton" and not (part.get("template_confirmed") and part.get("dieline_dxf_sha256")):
                 raise ValueError(f"{part['id']}: 原生平展为审图件，机用需核实本单工艺刀版与压痕端点。")
-            if method in ("cap","sleeve"):
+            if method in ("cap","sleeve","carton_blank"):
                 if not part.get("template_confirmed") or not source_note(part.get("process_basis")):
                     raise ValueError(f"{part['id']}: 展开工艺待核，请在 process.basis 记录本单工艺来源，核实后设 confirmed 为 true。")
                 if not part.get("compensation_recorded"):

@@ -175,25 +175,57 @@ def draw_native_carton(drawing, spec, folded, layers, job_dir, family):
     if len(united)!=1 or not united[0].isValid():
         raise ValueError("平展中面未构成单一有效的下料轮廓。")
     face = united[0]
-    box = face.BoundingBox()
     folds = hinge_spans(local,zmid,first.zlen)
-    size = write_profile(drawing,face,layers["CUT"])
-    for a,b in folds:
-        drawing.msp.add_line((a[0]-box.xmin,a[1]-box.ymin),(b[0]-box.xmin,b[1]-box.ymin),
-                             dxfattribs={"layer":layers["FOLD"]})
     if digest(flat_path)!=process["flat_step_sha256"].lower():
         raise ValueError("平展 STEP 在读取期间已变更。")
-    info = {"size_mm":size,"blank_size_mm":size,"pieces_per_instance":1,"holes":len(face.innerWires()),
-            "area_mm2":face.Area(),"thickness_mm":first.zlen,"flat_step_sha256":digest(flat_path),
-            "flat_indices":indices,"rigid_residuals_mm3":residuals,"hinges":len(folds),"template_confirmed":False,
-            "process_basis":source_note(process["basis"]),"basis":"按同版平展逐板核对刚体几何，中面联合取刀线，成对铰轴取模型折位。"}
-    if process.get("confirmed") is True:
-        verified = checked_input(job_dir,process,"dieline_dxf",{".dxf"})
-        check_dieline(verified,drawing,layers)
-        if digest(verified)!=process["dieline_dxf_sha256"].lower():
-            raise ValueError("工艺刀版在读取期间已变更。")
-        info.update(template_confirmed=True,dieline_dxf_sha256=digest(verified))
-    return info
+    records = [(face,folds)]
+    metadata = {}
+    if "_production_profile" in spec and process.get("confirmed") is not True:
+        from production_native import reshape_native
+        from OCP.StdFail import StdFail_NotDone
+        from OCP.Standard import Standard_Failure, Standard_ConstructionError, Standard_DomainError
+        try:
+            records, sizes = reshape_native(face,folds,[s[0] for s in sections],folded,spec,family,first.zlen)
+        except ValueError as exc:
+            metadata.update(production_status="review",production_reason=str(exc))
+        except (RuntimeError, StdFail_NotDone, Standard_Failure, Standard_ConstructionError, Standard_DomainError):
+            metadata.update(production_status="review",production_reason="按工艺尺寸重建原生边界失败，需核对本件生产刀线。")
+        else:
+            metadata.update(production_status="calculated",production_reason="",
+                            production_mm=sizes["production_mm"],applied_inner_mm=sizes["inner_mm"])
+    reports = []
+    for page,(profile,creases) in enumerate(records):
+        target = drawing
+        if page:
+            from cadquery.occ_impl.exporters.dxf import DxfDocument
+            target = DxfDocument()
+            for key in ("CUT","FOLD"):
+                target.add_layer(layers[key],color=7 if key=="CUT" else 1)
+        box = profile.BoundingBox()
+        size = write_profile(target,profile,layers["CUT"])
+        for a,b in creases:
+            target.msp.add_line((a[0]-box.xmin,a[1]-box.ymin),(b[0]-box.xmin,b[1]-box.ymin),
+                                dxfattribs={"layer":layers["FOLD"]})
+        info = {"size_mm":size,"blank_size_mm":size,"pieces_per_instance":1,"holes":len(profile.innerWires()),
+                "area_mm2":profile.Area(),"thickness_mm":first.zlen,"flat_step_sha256":process["flat_step_sha256"],
+                "flat_indices":indices,"rigid_residuals_mm3":residuals,"hinges":len(creases),"template_confirmed":False,
+                "process_basis":source_note(process["basis"]),"basis":"按同版平展逐板核对刚体几何，中面联合取刀线，成对铰轴取模型折位。",
+                **metadata}
+        if info.get("production_status")=="calculated":
+            info.update(basis="按成型内外面实测及本机工艺绘各片生产刀边与压线，保留原槽口和各自的孔型。")
+        if process.get("confirmed") is True:
+            verified = checked_input(job_dir,process,"dieline_dxf",{".dxf"})
+            check_dieline(verified,target,layers)
+            if digest(verified)!=process["dieline_dxf_sha256"].lower():
+                raise ValueError("工艺刀版在读取期间已变更。")
+            info.update(template_confirmed=True,dieline_dxf_sha256=digest(verified))
+            if "_production_profile" in spec:
+                info.update(production_status="verified_drawing",production_reason="")
+        reports.append((target,info))
+    primary=reports[0][1]
+    if len(reports)>1:
+        primary["_other_blanks"]=reports[1:]
+    return primary
 
 
 def check_dieline(path,drawing,layers):

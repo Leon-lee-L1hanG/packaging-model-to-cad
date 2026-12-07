@@ -100,9 +100,10 @@ def _panel_keys(shapes, names):
     return keys, tab, wall, up
 
 
-def _dimensions(space):
-    cuts = [p for e in space.query('LINE[layer=="CUT"]') for p in (e.dxf.start,e.dxf.end)]
-    folds = [(e.dxf.start,e.dxf.end) for e in space.query('LINE[layer=="FOLD"]')]
+def _dimensions(space, cut_layer="CUT", fold_layer="FOLD"):
+    cut_lines = [(e.dxf.start,e.dxf.end) for e in space.query(f'LINE[layer=="{cut_layer}"]')]
+    cuts = [p for pair in cut_lines for p in pair]
+    folds = [(e.dxf.start,e.dxf.end) for e in space.query(f'LINE[layer=="{fold_layer}"]')]
     uprights = sorted((min((a,b),key=lambda p:p.y) for a,b in folds if abs(a.x-b.x)<TOL),key=lambda p:p.x)
     across = [(a,b) if a.x<b.x else (b,a) for a,b in folds if abs(a.y-b.y)<TOL]
     result = []
@@ -130,6 +131,29 @@ def _dimensions(space):
             seen.add((role,length))
     for column in sorted(walls,reverse=True):
         hinges = sorted(walls[column],key=lambda pair:pair[1].y)
+        if len(hinges)==1 and column>0 and cuts:
+            _, crease = hinges[0]
+            x0 = divisions[column-1]
+            x1 = divisions[column] if column<len(divisions) else max(p.x for p in cuts)
+            # The vertical hinges are on the body side of the lone flap crease.
+            # A single open rim can run unbroken across several panels.
+            levels = [p.y-crease.y for a,b in folds if abs(a.x-b.x)<TOL and
+                      (abs(a.x-x0)<TOL or abs(a.x-x1)<TOL) for p in (a,b)]
+            if not levels or min(levels)<-TOL and max(levels)>TOL:
+                continue
+            body_side = 1 if max(levels)>TOL else -1
+            # Intersect horizontal cut edges with this panel, so a neighbouring
+            # flap length or a continuous rim's remote endpoint cannot be used.
+            points = [p for p in cuts if x0+TOL<p.x<x1-TOL]
+            for a,b in cut_lines:
+                left,right = max(x0,min(a.x,b.x)),min(x1,max(a.x,b.x))
+                if abs(a.y-b.y)<TOL and right-left>TOL:
+                    points.append(a.lerp(b,(right-a.x)/(b.x-a.x)))
+            for role,sign,row in (("flap",-body_side,1),("wall",body_side,2)):
+                tips = [p for p in points if sign*(p.y-crease.y)>TOL]
+                if tips:
+                    vertical(role, max(tips,key=lambda p:(round(sign*p.y,5),p.x)), crease, row)
+            continue
         if len(hinges)!=2:
             continue
         low, high = hinges

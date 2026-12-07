@@ -10,10 +10,31 @@ from cadquery.occ_impl.exporters.assembly import exportAssembly
 import ezdxf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from auto_job import auto_draw
+from auto_job import auto_draw, leaf_class, profile_or_views
 
 
 class FromAttachmentTest(TestCase):
+    def test_named_formed_cartons_and_divider_assembly_evidence(self):
+        for name in ("全页箱", "全頁箱", "全叠箱", "半頁箱", "半翼箱"):
+            with self.subTest(name=name):
+                self.assertEqual(leaf_class({"source_product_name":name}), "packaging")
+                self.assertEqual(profile_or_views(None, name)["method"], "views")
+        for paths,expected in [
+            ([["装配", "包装内衬"]], "packaging"),
+            ([["装配", "包裝組件"]], "packaging"),
+            ([["装配", "设备组件", "内衬"]], "product"),
+            ([["裝配", "產品組件", "包裝內襯"]], "product"),
+            ([["装配", "包装内衬"], ["装配", "产品"]], "product"),
+            ([["装配", "包装内衬"], ["装配", "未定"]], "unknown"),
+            ([["装配", "包装机"]], "unknown"),
+            ([["产品包装方案"]], "unknown"),
+            ([["装配"]], "unknown"),
+            ([], "unknown"),
+        ]:
+            with self.subTest(paths=paths):
+                self.assertEqual(leaf_class({"source_product_name":"隔板",
+                                             "source_assembly_paths":paths}), expected)
+
     def test_native_roles_cutouts_and_blank_material_without_a_job(self):
         scene = cq.Assembly(name="transport")
         product = cq.Assembly(name="产品组件")

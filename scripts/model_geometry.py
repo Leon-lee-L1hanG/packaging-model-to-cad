@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from itertools import chain, count
 
 import cadquery as cq
 from cadquery.occ_impl.exporters.dxf import DxfDocument
@@ -404,6 +405,26 @@ def load_step(path, reference_shapes=None, product_names=None, assembly_paths=No
     return [cq.Solid(shape) for shape in read_solids(path, reference_shapes, product_names, assembly_paths)]
 
 
+def paired_sleeve_size(spec, candidates, solids, paths):
+    from production_native import measure_sleeve_pair
+    pair = spec.get("paired_sleeve_solids")
+    own = spec["solid_indices"]
+    if not isinstance(pair,list) or len(pair)!=3 or len(own)!=3 or any(type(i) is not int for i in pair):
+        return None
+    peers = [p for _,_,p,_,_ in candidates if p["solid_indices"]==pair and
+             p.get("paired_sleeve_solids")==own and p.get("method")=="native_carton"]
+    if len(peers)!=1 or set(pair).intersection(own):
+        return None
+    def parents(row):
+        family = str(row.get("name","")).casefold()
+        return {tuple(path[:pos]) for i in row["solid_indices"] for path in paths.get(i,())
+                for pos,node in enumerate(path) if node.casefold()==family}
+    branch = parents(spec)
+    if len(branch)!=1 or branch!=parents(peers[0]):
+        return None
+    return measure_sleeve_pair([solids[i-1] for i in own],[solids[i-1] for i in pair])
+
+
 def draw_part(drawing, spec, selected, layers, job_dir=None, carton_family=None):
     method=spec.get("method")
     category=part_category(spec)
@@ -411,6 +432,9 @@ def draw_part(drawing, spec, selected, layers, job_dir=None, carton_family=None)
     if any(not s.isValid() or s.Volume()<=0 for s in selected):
         raise ValueError("选定实体未通过几何有效性检查。")
     from native_carton import draw_native_carton, named_carton_body
+    if "_shell_plan" in spec:
+        from production_parts import shell_blank
+        return shell_blank(drawing,spec,layers,spec["production_kind"],spec["_shell_plan"])
     if method in ("cap", "sleeve", "profile") and named_carton_body(spec.get("name")):
         raise ValueError("半页箱本体须使用已核对的原生平展 native_carton 或同版刀图；仅有成型体时可选 views。")
     if method=="native_carton":
@@ -535,6 +559,10 @@ def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
     specs=job.get("parts")
     if not isinstance(specs,list) or not specs:
         raise ValueError("先按 inventory 结果选取明确的包装件。")
+    from production_sizes import load_production_profile
+    from production_parts import carton_kind, material_code, shell_plan
+    profile = load_production_profile()
+    extra_numbers = count(len(specs)+1)
     drawing=DxfDocument()
     drawing.document.units=4
     drawing.document.linetypes.new("VIEW_HIDDEN",dxfattribs={"description":"Hidden edge","pattern":[6,4,-2]})
@@ -606,33 +634,76 @@ def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
             selected=[solids[i-1] for i in indices]
             from native_carton import check_tree_selection
             family=check_tree_selection(spec,assembly_paths,{"closed","cerrado","成型","闭合"})
+            # The profile is injected by the local runtime. Ignore reserved keys in a job.
+            spec = {k:v for k,v in spec.items() if not k.startswith("_")}
+            kind = carton_kind(spec)
+            proc = spec.get("process") or {}
+            method = spec["method"]
+            if method in ("native_carton","sleeve","cap") or (kind and method=="views"):
+                source_labels = [spec.get("name"),family,*[names.get(i) for i in indices]]
+                for i in indices:
+                    source_labels.extend(chain.from_iterable(assembly_paths.get(i, ())))
+                material = material_code(profile,spec,source_labels)
+                if method == "native_carton" and not proc.get("confirmed"):
+                    spec.update(_production_profile=profile,_production_material=material)
+                    if profile and material and spec.get("paired_sleeve_solids"):
+                        sizes = paired_sleeve_size(spec,candidates,solids,assembly_paths)
+                        if sizes:
+                            spec["production_input"]={"datum":"inner","dimensions_mm":sizes}
+                elif (kind and method in ("sleeve","cap","views")
+                      and (len(selected)==1 or (spec.get("group_basis") and all(
+                          discrepancy(selected[0],s.translate(selected[0].Center()-s.Center())) <= max(1e-5,s.Volume()*1e-9)
+                          for s in selected[1:])))
+                      and not (proc.get("confirmed") and source_note(proc.get("basis")) and
+                               ("panel_spans_mm" in proc or "panel_adjust_mm" in proc) and
+                               any(k in proc for k in ("height_mm","height_adjust_mm","flap_mm","flap_adjust_mm")))):
+                    plan = shell_plan(selected[0],spec,profile,material)
+                    if plan and plan["status"]=="calculated":
+                        shell_method = "sleeve" if kind=="sleeve" else "cap" if kind.endswith("_cap") else "carton_blank"
+                        spec = {**spec,"method":shell_method,"production_kind":kind,"_shell_plan":plan}
+                    elif plan:
+                        spec["_review_reason"] = plan["reason"]
             if spec.get("method")=="native_carton":
                 info=draw_part(drawing,spec,selected,layers,job_dir or step.parent,family)
             else:
                 info=draw_part(drawing,spec,selected,layers)
+            if info.get("production_status")=="calculated":
+                rows = profile.get("materials",{})
+                board = rows.get(material) or next((r for r in rows.values() if isinstance(r,dict)
+                                                 and material in r.get("aliases",[])),{})
+                if type(board.get("corrugated")) is bool:
+                    info["corrugated"]=board["corrugated"]
+                if kind:
+                    info["production_kind"]=kind
+            if (kind or method in ("native_carton","sleeve","cap")) and "production_status" not in info:
+                if info.get("template_confirmed") and (info.get("compensation_recorded") or info.get("dieline_dxf_sha256")):
+                    info["production_status"]="verified_drawing"
+                else:
+                    info.update(production_status="review",production_reason=spec.get("_review_reason") or
+                                "需核实本机材料、箱型、成型尺寸或同版工艺。")
             if category=="pallet":
                 info["pallet_bom"]=make_pallet_bom(spec,{i:solids[i-1] for i in indices},discrepancy,specs)
         except ValueError as exc:
             raise ValueError(f"{pid} ({spec.get('name') or pid}): {exc}") from exc
         method=spec["method"]
         assembly=method in ("views","section")
-        folded=method in ("sleeve","cap")
+        folded=method in ("sleeve","cap","carton_blank")
         default_count=1 if method=="native_carton" or (assembly and "instance_residuals_mm3" not in info) else len(indices)*info["pieces_per_instance"]
         quantity=spec.get("quantity",default_count)
         if type(quantity) is not int or quantity<=0:
             raise ValueError(f"{pid} 的 quantity 必须是实际正整数件数。")
         warnings=[]
         quantity_basis=source_note(spec.get("quantity_basis"))
-        if method=="sleeve":
+        if method=="sleeve" or (method=="carton_blank" and info.get("production_status")=="calculated"):
             if quantity % info["pieces_per_instance"]:
-                raise ValueError(f"{pid} 的 quantity 应为每套实际下料片数，两片接用量须为每套围框数的两倍。")
+                raise ValueError(f"{pid} 的 quantity 应为每套实际下料片数，两片接须按实际箱体数换算片数。")
             if quantity!=default_count and not quantity_basis:
                 raise ValueError(f"{pid} 选中的围框按分片实为每套 {default_count} 片；不同用量须给出 quantity_basis。")
             if info["stock_warning"]:
                 warnings.append(info["stock_warning"])
-        if folded and not(info["template_confirmed"] and info["compensation_recorded"]):
+        if folded and info.get("production_status")!="calculated" and not(info["template_confirmed"] and info["compensation_recorded"]):
             warnings.append("纸箱展开仍属方案；请确认工艺来源、最终压线间距及侧舌或箱片高度。")
-        if method=="native_carton" and not info["template_confirmed"]:
+        if method=="native_carton" and not info["template_confirmed"] and info.get("production_status")!="calculated":
             warnings.append("模型平展的成对铰轴仅为审图折位，生产压痕及折压补偿待同版刀图核对。")
         if assembly:
             warnings.append("该图描述组件/零件的成型几何；刀路、分层加工和粘合应另行核对。")
@@ -646,7 +717,7 @@ def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
         notes = notes.splitlines() if isinstance(notes,str) else notes
         legacy_holds = [line for line in notes if isinstance(line,str) and "装配让位尺寸待核" in line]
         if holds or legacy_holds:
-            info["machine_hold_reasons"] = list(dict.fromkeys([*holds,*legacy_holds]))
+            info["machine_hold_reasons"] = list(dict.fromkeys([*info.get("machine_hold_reasons",[]),*holds,*legacy_holds]))
         info.update(id=pid,kind=method,method=method,layer_prefix=prefix,layers=layers,
                     part_category=category,selection_basis=basis,
                     source_solids=indices,solid=indices[0],name=spec.get("name",pid),
@@ -656,6 +727,26 @@ def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
             if key in spec:
                 info[key]=spec[key]
         parts.append(info)
+        for page,(fragment,sibling) in enumerate(info.pop("_other_blanks", []),2):
+            # One formed carton may yield several different manufactured blanks.
+            new_prefix = f"P{next(extra_numbers)}"
+            new_layers = {role:f"{new_prefix}_{role}" for role in layers}
+            for role,new_name in new_layers.items():
+                drawing.add_layer(new_name,color={"HIDDEN":8,"FOLD":1}.get(role,7),
+                                  linetype="VIEW_HIDDEN" if role=="HIDDEN" else "CONTINUOUS")
+                for edge in fragment.msp.query(f'*[layer=="{layers[role]}"]'):
+                    copy = edge.copy()
+                    copy.dxf.layer = new_name
+                    drawing.msp.add_entity(copy)
+            item_id = f"{pid}-blank-{new_prefix}"
+            if item_id in ids:
+                raise ValueError("生产分片的名称与已有分件编号重复。")
+            ids.add(item_id)
+            info.setdefault("source_job_id", pid)
+            part_name = spec.get("name",pid)
+            info["name"] = f"{part_name}（第1片）"
+            parts.append({**info,**sibling,"name":f"{part_name}（第{page}片）",
+                          "id":item_id,"layer_prefix":new_prefix,"layers":new_layers})
     if not parts:
         details = [f"{row['id']}：{row.get('detail','实体用途待核。')}" for row in skipped
                    if row["reason"] in ("selection_unverified","unknown")]

@@ -215,6 +215,12 @@ def build(args, *, versioned=False):
                     raise
     result = {"drawing": str(target), "report": str(report), "sheets": len(sheet_info["sheets"]),
               "native_dimensions": sheet_info["native_dimensions"]}
+    cartons = [{k:part[k] for k in ("id","name","production_status","production_reason","machine_hold_reasons") if part.get(k)}
+               for part in geom_info["parts"] if part.get("production_status")]
+    if cartons:
+        pending = sum(p["production_status"]=="review" for p in cartons)
+        result.update(production_status="review" if pending==len(cartons) else "partial" if pending else "ready_dimensions",
+                      production_parts=cartons)
     unresolved = [row for row in geom_info.get("excluded_parts", [])
                   if row["reason"] in ("unknown", "selection_unverified")]
     if unresolved:
@@ -252,8 +258,8 @@ def verify_delivery(step, job, drawing):
     if native:
         specs={spec.get("id",f"P{n}"):spec for n,spec in enumerate(json.loads(job_bytes)["parts"],1)}
         for part in native:
-            process=specs.get(part["id"],{}).get("process") or {}
-            keys=["flat_step","dieline_dxf"] if part.get("template_confirmed") else ["flat_step"]
+            process=specs.get(part.get("source_job_id",part["id"]),{}).get("process") or {}
+            keys=["flat_step","dieline_dxf"] if part.get("dieline_dxf_sha256") or part.get("template_confirmed") else ["flat_step"]
             for key in keys:
                 expected=part.get(key+"_sha256")
                 filename=process.get(key)
@@ -293,6 +299,12 @@ def main():
     native = cmds.add_parser("export-ics", help="Use CAXA 3D on Windows to export STEP.")
     native.add_argument("source", type=Path)
     native.add_argument("output", type=Path)
+    sizes = cmds.add_parser("production-sizes",help="用本机材料表计算本单纸箱生产尺寸与每片下料尺寸。")
+    sizes.add_argument("kind",choices=("half_box","full_box","sleeve","top_cap","bottom_cap"))
+    sizes.add_argument("material")
+    sizes.add_argument("dimensions",nargs=3,type=float,metavar=("L","W","H"))
+    sizes.add_argument("--datum",choices=("inner","outer","production","body_inner"),default="inner")
+    sizes.add_argument("--body-thickness",type=float)
     profile = cmds.add_parser("title-profile", help="查看或更新后续出图使用的本机图幅信息。",
                               epilog="可用字段：" + "、".join(names[0] for names in FIELDS.values()))
     profile.add_argument("--set", dest="assignments", metavar=("字段","值"), nargs=2, action="append",
@@ -300,7 +312,12 @@ def main():
     profile.add_argument("--clear", dest="removals", metavar="字段", action="append",
                          default=[], help="清空一个已保存的字段；可重复使用。")
     args = parser.parse_args()
-    if args.command == "auto":
+    if args.command == "production-sizes":
+        from production_sizes import calculate_production, load_production_profile
+        computed = calculate_production(load_production_profile(),args.kind,args.material,args.dimensions,
+                                        datum=args.datum,body_thickness_mm=args.body_thickness)
+        result = {k:computed[k] for k in ("status","reason","production_mm","pieces","stock_warning") if k in computed}
+    elif args.command == "auto":
         from auto_job import auto_draw
         result = auto_draw(args)
     elif args.command == "build":

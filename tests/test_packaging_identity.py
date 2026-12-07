@@ -24,6 +24,10 @@ class PackagingIdentityTests(unittest.TestCase):
         self.assertFalse(packaging_identity(row,{1:"NONE"},{1:[["方案.ics","产品"]]},set())[0])
         self.assertFalse(packaging_identity(row,{1:"产品托"},{}, {1})[0])
         self.assertFalse(packaging_identity({"name":"零件7","solid_indices":[1]}, {1:"NONE"},{},set())[0])
+        divider = {"name":"隔板", "solid_indices":[1]}
+        self.assertTrue(packaging_identity(divider,{1:"隔板"},{1:[["装配","包装内衬"]]},set())[0])
+        self.assertFalse(packaging_identity(divider,{1:"隔板"},{1:[["装配"]]},set())[0])
+        self.assertFalse(packaging_identity(divider,{1:"隔板"},{1:[["设备组件","包装内衬"]]},set())[0])
 
     def test_same_job_retains_only_manufacturing_parts(self):
         with TemporaryDirectory() as folder:

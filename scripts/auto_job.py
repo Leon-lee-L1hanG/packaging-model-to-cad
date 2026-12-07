@@ -14,7 +14,7 @@ from auto_carton import carton_groups, carton_row
 from auto_pallet import pallet_groups
 from model_geometry import CannotFlatten, constant_profile, discrepancy
 from packing_context import classify_surrounding, _CONTACT_MM, _intersects_boxes
-from part_categories import _leaf_role, _PRODUCT_GROUP, _GENERIC_LEAF, part_category
+from part_categories import _leaf_role, _PRODUCT_GROUP, _GENERIC_LEAF, _FORMED_CARTON, _packaging_divider, part_category
 from step_inventory import digest, read_solids
 
 
@@ -25,16 +25,17 @@ _STOCK = re.compile(r"蜂窝(?:纸板|板)|瓦楞纸板|珍珠[棉绵]|泡棉|�
 
 def leaf_class(row):
     name = row.get("source_product_name", "")
-    ancestors = [n for path in row.get("source_assembly_paths", []) for n in path]
+    paths = row.get("source_assembly_paths", [])
+    ancestors = [n for path in paths for n in path]
     if any(_PRODUCT_GROUP.fullmatch(n.strip()) for n in ancestors) or _leaf_role(name) == "product":
         return "product"
     if any(_HANDLE.search(n) for n in [name, *ancestors]):
         return "hardware"
-    return _leaf_role(name) or "unknown"
+    return _leaf_role(name) or ("packaging" if _packaging_divider(name, paths) else "unknown")
 
 
 def profile_or_views(solid, name):
-    if re.search(r"纸箱|箱体|开槽箱|半[页翼]箱|围框|天地盖|[天地]盖|carton|sleeve", name, re.I):
+    if _FORMED_CARTON.search(name):
         return {"method": "views", "formed_review_only": True,
                 "notes": "成型视图。模型未给出本件经核对的平展。"}
     try:
@@ -112,6 +113,18 @@ def make_job(step, inventory, flat_for):
         parts.append(part)
         taken.update(indices)
         carton_ids.update(indices)
+    sleeve_parents = defaultdict(list)
+    for part in parts:
+        if part.get("part_type")=="sleeve" and len(part["solid_indices"])==3 and part["method"]=="native_carton":
+            branch = part["name"]
+            parents = {tuple(path[:path.index(branch)]) for i in part["solid_indices"] for path in paths[i] if branch in path}
+            if len(parents)==1:
+                sleeve_parents[parents.pop()].append(part)
+    for pair in sleeve_parents.values():
+        if len(pair)==2:
+            first, second = pair
+            first["paired_sleeve_solids"] = second["solid_indices"]
+            second["paired_sleeve_solids"] = first["solid_indices"]
     for pallet in pallet_groups(solids, inventory, taken):
         parts.append(pallet)
         taken.update(pallet["solid_indices"])

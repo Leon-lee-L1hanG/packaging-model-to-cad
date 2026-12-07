@@ -670,7 +670,9 @@ def sheet_notes(part, spec, method, ext):
         values.append("成型外形 " + size_text(formed))
     if flat:
         size = part.get("blank_size_mm") or [ext.size.x,ext.size.y]
-        if method=="native_carton":
+        if part.get("production_status")=="calculated":
+            tag = "生产展开"
+        elif method=="native_carton":
             tag = "工艺刀版已核展开" if part.get("template_confirmed") else "模型平展（生产压痕待核）"
         elif method in ("sleeve","cap"):
             tag = "工艺展开" if part.get("template_confirmed") and part.get("compensation_recorded") else "名义展开"
@@ -687,6 +689,10 @@ def sheet_notes(part, spec, method, ext):
             values.append(tag + " " + size_text(size))
     elif not any(view.get("view")=="isometric" for view in part.get("views",[])):
         values.append("正交视图" if method in ("views","projection") else "截面参考")
+    if part.get("production_status")=="review":
+        values.append("模型尺寸，生产待核")
+    if part.get("production_status")=="calculated":
+        values.extend(part.get("machine_hold_reasons",[]))
     stock=spec.get("machine_size_mm",part.get("machine_size_mm"))
     layout=spec.get("machine_layout",part.get("machine_layout"))
     if stock is not None:
@@ -840,7 +846,7 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
         if key in ids:
             raise ValueError(f"{key} 重复的分件编号。")
         ids.add(key)
-        spec = specs.get(key,{})
+        spec = dict(specs.get(part.get("source_job_id",key),{}))
         if "source_solids" in part and "solid_indices" in spec and part["source_solids"]!=spec["solid_indices"]:
             raise ValueError(f"{key} 的作业单实体编号与本次几何来源不一致。")
         method = part.get("method") or part.get("kind","profile")
@@ -848,6 +854,21 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
         prefix = part.get("layer_prefix") or key
         names = part.get("layers") or {s:prefix+"_"+s for s in ("CUT","FOLD","VIEW","HIDDEN","SECTION","NOTES")}
         names = {r.upper():n for r,n in names.items()}
+        if part.get("production_status")=="calculated":
+            spec.update(name=part["name"],method=method)
+            spec.pop("formed_review_only",None)
+            kind = part.get("production_kind")
+            if kind:
+                spec["part_type"] = "cap" if kind.endswith("_cap") else "sleeve" if kind=="sleeve" else "box"
+            if "corrugated" in part:
+                spec.setdefault("corrugated",part["corrugated"])
+            if spec.get("notes") in ("成型视图。模型未给出本件经核对的平展。","成型审图，需同一箱体的原生平展状态核对展开。"):
+                spec["notes"]=""
+            if method in ("native_carton","carton_blank","sleeve"):
+                from auto_carton import _dimensions
+                spec["dimensions"] = _dimensions(source.modelspace(),names["CUT"],names["FOLD"])
+            elif method=="cap":
+                spec.pop("dimensions",None)
         groups={r:geometry.get(n.upper(),[]) for r,n in names.items()}
         drawn=[]
         for role,name in names.items():
@@ -879,13 +900,31 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
             raise ValueError(f"{key} 工程图有 {len(openings)} 个闭合内切口，当前分件的来源几何有 {part['holes']} 个，请核对原模型或刀版。")
         if flat:
             features=[]
+            if method=="cap" and part.get("production_status")=="calculated":
+                vertical = [e for e in groups["FOLD"] if e.dxftype()=="LINE" and abs(e.dxf.start.x-e.dxf.end.x)<1e-6]
+                if len(vertical)!=2:
+                    raise ValueError(f"{key} 生产盖缺少两条外翻边中心压线。")
+                ends = [sorted((e.dxf.start,e.dxf.end),key=lambda p:p.y) for e in sorted(vertical,key=lambda e:e.dxf.start.x)]
+                left,right = ends[0][0],ends[1][0]
+                corner0,corner1 = ext.extmin,ext.extmax
+                spec["dimensions"] = [
+                    dict(type="x",p1=tuple(left.vec2),p2=tuple(right.vec2),row=1),
+                    dict(type="x",p1=tuple(corner0.vec2),p2=tuple(left.vec2),row=1),
+                    dict(type="y",p1=tuple(right.vec2),p2=tuple(ends[1][1].vec2),row=1)]
+                if abs((corner1.x-right.x)-(left.x-corner0.x))>1e-6:
+                    spec["dimensions"].append(dict(type="x",p1=tuple(right.vec2),p2=tuple(corner1.vec2),row=1))
             if spec.get("auto_feature_dimensions",True):
                 folds=[e for e in drawn if e.dxf.layer==names.get("FOLD")]
                 extra=derived(drawn,names.get("CUT"),names.get("FOLD"),ext,openings)
-                if method=="native_carton" and spec.get("dimensions") and spec.get("model_review"):
+                if spec.get("dimensions") and ((method=="native_carton" and spec.get("model_review")) or part.get("production_status")=="calculated"):
                     # The native wall/flap intervals already locate the modeled
                     # hinges. Cross-panel pitch chains add redundant dimensions.
                     extra=[d for d in extra if d.get("feature")!="fold_position"]
+                if method=="cap" and part.get("production_status")=="calculated":
+                    # Locate scores by their centre lines. One slot width plus the
+                    # centre spacing already determines the clear gap and margins.
+                    slot_width = next((d for d in extra if d.get("feature")=="slot_width"), None)
+                    extra = [slot_width] if slot_width else []
                 features=opening_dimensions(openings,folds)+extra
             if part.get("profile_front"):
                 features.extend(projection_dimensions(part,drawn,names))
@@ -894,7 +933,7 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
         part_warnings = as_lines(part.get("warnings"))
         if checks["cut_nodes_with_degree_other_than_two"]:
             part_warnings.append("刀线存在开口或分叉节点，需复核轮廓。")
-        if method in ("sleeve","cap") and not (part.get("template_confirmed") and part.get("compensation_recorded")):
+        if method in ("sleeve","cap") and part.get("production_status")!="calculated" and not (part.get("template_confirmed") and part.get("compensation_recorded")):
             part_warnings.append("名义展开，折压补偿及接头工艺待核。")
         view_labels=[]
         view_tops=[]

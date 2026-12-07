@@ -20,37 +20,48 @@ def _fit(rect, width, height):
     return min((x1-x0-2)/max(width,1.e-6), (y1-y0-2)/max(height,1.e-6))
 
 
-def content_layout(width, height, nw, nh, table, *, frame_factor=1., table_size=None):
+def column_scales(nw, nh, table_size):
+    """Fit the editable note and table together between the title and top margin."""
+    note_scale = min(1., 129./max(nw, 1.), 152./max(nh, 1.))
+    if table_size is None:
+        return note_scale, 1.
+    w, h = table_size
+    table_scale = min(1., 140./w)
+    available = 196. - 40. - 5.
+    combined = nh*note_scale + h*table_scale
+    shrink = min(1., available/combined)
+    return note_scale*shrink, table_scale*shrink
+
+
+def content_layout(width, height, nw, nh, *, frame_factor=1., table_size=None, table_scale=1.):
     """Paper-mm rectangles for one part, its note, and the pallet table above the title."""
     table_box = None
-    table_scale = 1.
     # One annotation unit is a paper millimetre on a print layout. In model
     # space the title and parts list can keep a shared size inside a bigger frame.
     left = 10.*frame_factor + 4.
     right = 287.*frame_factor - 4.
     top = 200.*frame_factor - 4.
     title_top = 10.*frame_factor + 30.
-    side_right = right-nw-6.
-    low_note_top = left+nh
-    above_bottom = max(title_top+4.,low_note_top+5.)
-    candidates = []
-    if table is not None:
-        from pallet_bom import bom_size
-        w,h = table_size or bom_size(table)
-        table_scale = min(1., 140./w, 156./h)
+    note_left = right-nw
+    body_right = note_left-6.
+    note_bottom = title_top+4.
+    candidates = [(body_right,note_bottom)]
+    if table_size is not None:
+        w,h = table_size
         table_right = 287.*frame_factor
         table_left,table_top = table_right-w*table_scale, title_top+h*table_scale
         table_box = (table_left,title_top,table_right,table_top)
-        above_bottom = max(above_bottom,table_top+5.)
-        if nh+table_top+5.<=top:
-            candidates.append(((left,title_top+4.,min(side_right,table_left-5.),top), (right-nw,top)))
-            candidates.append(((left,table_top+5.,side_right,top), (right-nw,top)))
-        candidates.append(((left,max(title_top+4.,low_note_top+5.),table_left-5.,top), (left,low_note_top)))
-    else:
-        candidates.append(((left,title_top+4.,side_right,top), (right-nw,top)))
-    candidates.append(((left,above_bottom,right,top), (left,low_note_top)))
-    rect, note_anchor = max(candidates,key=lambda candidate:_fit(candidate[0],width,height))
-    return rect,note_anchor,table_box,table_scale
+        candidates = [(min(body_right,table_left-5.),note_bottom), (body_right,table_top+5.)]
+        note_bottom = table_top+5.
+    # Share a vertical centre even when a wide, shallow blank occupies only a
+    # fraction of the figure area. On a pallet sheet the note sits above its BOM.
+    rectangles = []
+    for end, bottom in candidates:
+        cy = min(top-nh/2, max(note_bottom+nh/2, (bottom+top)/2))
+        half_height = min(cy-bottom, top-cy)
+        rectangles.append((left,cy-half_height,end,cy+half_height))
+    rect = max(rectangles,key=lambda r:_fit(r,width,height))
+    return rect,(note_left,(rect[1]+rect[3]+nh)/2),table_box
 
 
 def is_frame_border(entity, title):
@@ -109,16 +120,17 @@ def add_sheet_layouts(doc, sheets, *, previous_layouts=()):
         paper.add_entity(note)
         text_box = bbox.extents([note])
         table = sheet.get("pallet_bom")
-        fit = min(1., 129/max(text_box.size.x,1.), (148. if table is not None else 176.)/max(text_box.size.y,1.))
+        from pallet_bom import bom_size, draw_bom
+        table_size = bom_size(table) if table is not None else None
+        fit,table_scale = column_scales(text_box.size.x, text_box.size.y, table_size)
         if fit<1:
             note.transform(Matrix44.scale(fit))
             text_box = bbox.extents([note])
         nw, nh = text_box.size.x, text_box.size.y
         left,bottom,right,top = sheet["figure_bounds_mm"]
         width,height = right-left,top-bottom
-        rect,(nx,ny),table_box,table_scale = content_layout(width,height,nw,nh,table)
+        rect,(nx,ny),table_box = content_layout(width,height,nw,nh,table_size=table_size,table_scale=table_scale)
         if table_box is not None:
-            from pallet_bom import draw_bom
             draw_bom(paper,table,table_box[:2],table_scale,bordered_by_frame=True)
         note.translate(nx-text_box.extmin.x, ny-text_box.extmax.y, 0)
 

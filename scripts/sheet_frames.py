@@ -5,7 +5,7 @@ from statistics import median
 from ezdxf import bbox, zoom
 from ezdxf.math import Matrix44
 
-from sheet_layouts import FRAME_LAYERS, add_sheet_layouts, content_layout, is_frame_border, _fit
+from sheet_layouts import FRAME_LAYERS, add_sheet_layouts, column_scales, content_layout, is_frame_border, _fit
 from part_categories import category_from_note, part_category
 
 
@@ -63,13 +63,13 @@ def _measure_sheet(s, entities, category, note):
     # reflowed note. The outer frame can have a different model-space scale.
     note_scale = note.dxf.char_height/s["note_block"]["paper_height_mm"]
     nw,nh = note_bounds.size.x/note_scale,note_bounds.size.y/note_scale
-    note_fit = min(1.,129./max(nw,1.),(148. if table is not None else 176.)/max(nh,1.))
-    layout_args = (bounds.size.x,bounds.size.y,nw*note_fit,nh*note_fit,table)
-    rect,*_ = content_layout(*layout_args,table_size=table_size)
+    note_fit,table_scale = column_scales(nw,nh,table_size)
+    layout_args = (bounds.size.x,bounds.size.y,nw*note_fit,nh*note_fit)
+    rect,*_ = content_layout(*layout_args,table_size=table_size,table_scale=table_scale)
     natural = max(s["dimension_text_height_mm"]/s.get("dimension_target_paper_mm",4.5),
                   1./_fit(rect,bounds.size.x,bounds.size.y))
     return dict(frame=frame,figure=figure,bounds=bounds,old_scale=old_scale,table=table,
-                table_size=table_size,note_bounds=note_bounds,note_scale=note_scale,note_fit=note_fit,
+                table_size=table_size,table_scale=table_scale,note_bounds=note_bounds,note_scale=note_scale,note_fit=note_fit,
                 layout_args=layout_args,natural=natural)
 
 
@@ -83,9 +83,9 @@ def _balanced_scales(measures):
     annotation = math.sqrt(median(natural)*largest)
     needed=[]
     for m in measures:
-        w,h,nw,nh,table=m["layout_args"]
+        w,h,nw,nh=m["layout_args"]
         def fits(factor):
-            rect,*_ = content_layout(w,h,nw,nh,table,frame_factor=factor,table_size=m["table_size"])
+            rect,*_ = content_layout(w,h,nw,nh,frame_factor=factor,table_size=m["table_size"],table_scale=m["table_scale"])
             return _fit(rect,w,h)*annotation>=1.
         low,high=1.,max(1.,m["natural"]/annotation)
         if not fits(low):
@@ -160,8 +160,9 @@ def reframe_sheets(doc, sheets, *, keep_ids=None, minimum_frame_mm=None):
         entities = groups[key]
         x0,y0,x1,y1 = s["frame_mm"]
         bounds,figure,table=m["bounds"],m["figure"],m["table"]
-        rect,note_anchor,bom_box,bom_scale=content_layout(*m["layout_args"],frame_factor=scale/annotation,
-                                                          table_size=m["table_size"])
+        bom_scale=m["table_scale"]
+        rect,note_anchor,bom_box=content_layout(*m["layout_args"],frame_factor=scale/annotation,
+                                               table_size=m["table_size"],table_scale=bom_scale)
         row = 2 if upper_count and category=="epe" else 1
         column = number-upper_count if row==2 else number
         width,height = PAPER_W*scale,PAPER_H*scale
