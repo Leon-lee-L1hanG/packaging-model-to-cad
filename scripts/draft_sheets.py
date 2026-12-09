@@ -20,7 +20,7 @@ from drafting_features import aligned_endpoint, arc_angle, axis_key, check_point
 from drafting_openings import internal_openings, opening_dimensions
 from dimension_witness import outer_witness_anchor
 from part_categories import part_category
-from sheet_frames import reframe_sheets
+from sheet_frames import VIEW_NAMES, reframe_sheets
 from flute_marks import add_flute_mark
 from title_logo import add_title_logo
 from title_profile import effective_title_values
@@ -32,12 +32,12 @@ def data(value):
     return value
 
 
-def fmt(v):
-    return f"{float(v):.1f}".rstrip("0").rstrip(".")
+def fmt(v, places=1):
+    return f"{float(v):.{places}f}".rstrip("0").rstrip(".")
 
 
 def size_text(values):
-    return "×".join(fmt(x) for x in values) + " mm"
+    return "*".join(fmt(x,places=5) for x in values)
 
 
 def as_lines(value):
@@ -55,7 +55,7 @@ def note_layout(lines):
     def rows_at(width, height):
         rows = []
         for line in (row for field in lines for row in field.splitlines()):
-            tokens = re.findall(r"\d+(?:\.\d+)?(?:×\d+(?:\.\d+)?)*(?: mm)?|[A-Za-z0-9_.-]+|.", line)
+            tokens = re.findall(r"\d+(?:\.\d+)?(?:\*\d+(?:\.\d+)?)*(?: mm)?|[A-Za-z0-9_.-]+|.", line)
             row, advance = "", 0.
             for token in tokens:
                 weights = [height*(1.04 if unicodedata.east_asian_width(c) in ("F","W") else .55)
@@ -197,7 +197,7 @@ def finish_dimension(d, h):
     return d.dimension
 
 
-def linear(space, p1, p2, dtype, side, row, ext, h, geometry, edge=None, along_shift=None):
+def linear(space, p1, p2, dtype, side, row, ext, h, geometry, edge=None, along_shift=None, *, places=1):
     is_x = dtype == "x"
     distance = abs(p2[0]-p1[0]) if is_x else abs(p2[1]-p1[1])
     if distance <= 1e-7:
@@ -207,22 +207,23 @@ def linear(space, p1, p2, dtype, side, row, ext, h, geometry, edge=None, along_s
         edge = ext.extmin.y-level if is_x else ext.extmax.x+level
     base = (p1[0],edge) if is_x else (edge,p1[1])
     d = space.add_linear_dim(base,p1,p2,angle=0 if is_x else 90,dimstyle="Standard",
-                             override=dimension_style(h),
+                             override={**dimension_style(h),"dimdec":places},
                              dxfattribs={"layer":"DIM","color":1})
     # The numeral sits above its line. Outside arrows alone do not require
     # displacing a readable number into the next segment of a dimension chain.
-    narrow = distance < h*(.2+.667*len(fmt(distance)))
+    text_length = len(fmt(distance,places))
+    narrow = distance < h*(.2+.667*text_length)
     if along_shift is not None:
         mid=Vec2(p1).lerp(Vec2(p2))
         text=(mid.x+along_shift,edge+.8*h) if is_x else (edge-.8*h,mid.y+along_shift)
         d.set_location(text,leader=False)
-    elif not is_x and distance < h*(1.1+.667*len(fmt(distance))):
+    elif not is_x and distance < h*(1.1+.667*text_length):
         # On a short vertical interval place the number beside its own arrows.
         # Moving it upward would label the next interval in the same chain.
         d.dimension.dxf.text_rotation=0
-        d.set_location((edge+h*(.55+.40*len(fmt(distance))),(p1[1]+p2[1])*.5),leader=False)
+        d.set_location((edge+h*(.55+.40*text_length),(p1[1]+p2[1])*.5),leader=False)
     elif narrow:
-        offset = h*(1.5+.5*len(fmt(distance)))
+        offset = h*(1.5+.5*text_length)
         text = (max(p1[0],p2[0])+offset,edge+.9*h) if is_x else (edge-.9*h,max(p1[1],p2[1])+offset)
         d.set_location(text,leader=False)
     result = finish_dimension(d, h)
@@ -350,7 +351,7 @@ def local_radius_dimension(space, arc, specified, hole, geometry, previous, h):
     raise RadiusClearanceError("圆弧周围放不下可读的半径尺寸，请调整视图或指定实际弧上的 angle。")
 
 
-def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, views=(), *, native_hinges=False):
+def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, views=(), *, native_hinges=False, places=1):
     result,placements = [],[]
     used = Counter()
     chains={}
@@ -534,7 +535,7 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
         p1,p2=(outer_witness_anchor(geometry,dim_bounds,definition[k],tangent,outward) for k in ("p1","p2"))
         if native_hinges or definition.get("feature","").startswith(("opening_","slot_")):
             linear_layout[len(result)] = (p1,p2,dtype,side,row,dim_bounds,edge)
-        result.append(linear(space,p1,p2,dtype,side,row,dim_bounds,h,geometry,edge))
+        result.append(linear(space,p1,p2,dtype,side,row,dim_bounds,h,geometry,edge,places=places))
         placements.append(side)
     # Closely spaced slots can force adjacent dimension labels outside their
     # own interval. Re-render conflicting linear dimensions on the same side,
@@ -553,10 +554,10 @@ def add_dimensions(space, specs, geometry, ext, h, flat, features, openings, vie
         is_x = dtype=="x"
         base = edge if edge is not None else (bounds.extmin.y-3.8*h*row if is_x else bounds.extmax.x+3.8*h*row)
         interval = abs((p2.x-p1.x) if is_x else (p2.y-p1.y))
-        shift = interval/2 + h*(1+.42*len(fmt(interval)))
+        shift = interval/2 + h*(1+.42*len(fmt(interval,places)))
         for lanes,offset in ((0,-shift),(0,shift),(1,None),(2,None),(1,-shift),(1,shift)):
             candidate = linear(space,p1,p2,dtype,side,row,bounds,h,geometry,
-                               base+(-1 if is_x else 1)*lanes*2*h,offset)
+                               base+(-1 if is_x else 1)*lanes*2*h,offset,places=places)
             result[i] = candidate
             trial, new_affected = conflicts(result)
             if trial<score:
@@ -658,41 +659,45 @@ def projection_dimensions(part, geometry, names):
     return result
 
 
-def sheet_notes(part, spec, method, ext):
-    flat = method not in ("views","projection","section")
-    formed = spec.get("formed_size_mm") or part.get("formed_size_mm") or part.get("outside_mm")
-    if not formed and not flat:
+def part_specification(part, spec, method, ext):
+    def dimensions(values, count):
+        if (not isinstance(values,(tuple,list)) or len(values)!=count or
+                any(type(v) not in (float,int) or not math.isfinite(v) or v<=0 for v in values)):
+            raise ValueError(f"规格须为 {count} 个正数，单位 mm。")
+        return list(values)
+
+    if spec.get("formed_size_mm") is not None:
+        return dimensions(spec["formed_size_mm"],3), "工单指定的成型规格"
+    formed = part.get("formed_size_mm") or part.get("outside_mm")
+    if formed:
+        a,b,h = dimensions(formed,3)
+        return [max(a,b),min(a,b),h], part.get("formed_size_basis","实测成型外尺寸")
+    if method in ("views","projection","section"):
         views = {v["view"]:v["size_mm"] for v in part.get("views",[]) if "size_mm" in v}
         if "front" in views and "top" in views:
-            formed = [views["front"][0], views["top"][1], views["front"][1]]
-    values = []
-    if formed:
-        values.append("成型外形 " + size_text(formed))
-    if flat:
-        size = part.get("blank_size_mm") or [ext.size.x,ext.size.y]
-        if part.get("production_status")=="calculated":
-            tag = "生产展开"
-        elif method=="native_carton":
-            tag = "工艺刀版已核展开" if part.get("template_confirmed") else "模型平展（生产压痕待核）"
-        elif method in ("sleeve","cap"):
-            tag = "工艺展开" if part.get("template_confirmed") and part.get("compensation_recorded") else "名义展开"
-        else:
-            tag = "平面轮廓"
-        if method=="sleeve" and "seam_side" in part:
-            side = "左" if part["seam_side"]=="left" else "右"
-            construction = "两片接" if part["pieces_per_instance"]==2 else "一片成型"
-            values.insert(0,"单片"+tag+" "+size_text(size))
-            values.append(f"{construction}，每片{side}钉条")
-            if part.get("stock_warning"):
-                values.append(part["stock_warning"])
-        else:
-            values.append(tag + " " + size_text(size))
-    elif not any(view.get("view")=="isometric" for view in part.get("views",[])):
-        values.append("正交视图" if method in ("views","projection") else "截面参考")
-    if part.get("production_status")=="review":
-        values.append("模型尺寸，生产待核")
-    if part.get("production_status")=="calculated":
-        values.extend(part.get("machine_hold_reasons",[]))
+            a,b,h = dimensions([views["front"][0],views["top"][1],views["front"][1]],3)
+            return [max(a,b),min(a,b),h], "成型三视图的水平长宽与竖直高度"
+    elif method=="profile":
+        return dimensions(part.get("blank_size_mm") or [ext.size.x,ext.size.y],2), "平面加工轮廓长宽"
+    return [], "缺少成型长宽高"
+
+
+def sheet_notes(part, spec, method, sizes):
+    process = []
+    if method=="sleeve" and "seam_side" in part:
+        side = "左" if part["seam_side"]=="left" else "右"
+        construction = "两片接" if part["pieces_per_instance"]==2 else "一片成型"
+        process.append(f"{construction}，每片{side}钉条")
+        if part.get("stock_warning"):
+            process.append(part["stock_warning"])
+    if part.get("trial_only") and part.get("trial_basis"):
+        process.append("试样展开依据："+part["trial_basis"])
+    elif part.get("production_status")=="review" and not part.get("trial_only"):
+        process.append("模型尺寸，生产待核")
+    if part.get("slot_source")=="local_default":
+        process.append("开槽宽 "+fmt(part["slot_mm"],places=5)+" mm（本机默认）")
+    if part.get("production_status")=="calculated" or part.get("trial_only"):
+        process.extend(part.get("machine_hold_reasons",[]))
     stock=spec.get("machine_size_mm",part.get("machine_size_mm"))
     layout=spec.get("machine_layout",part.get("machine_layout"))
     if stock is not None:
@@ -701,23 +706,25 @@ def sheet_notes(part, spec, method, ext):
             raise ValueError("上机尺寸须为工艺资料给出的两个正数，单位 mm。")
         if layout is not None and (not isinstance(layout,str) or not re.fullmatch(r"[1-9][0-9]*[:：][1-9][0-9]*",layout)):
             raise ValueError("拼版标记按工艺单填写，例如 1:2。")
-        values.append("上机尺寸："+size_text(stock)+(f"（{layout}）" if layout else ""))
+        process.append("上机尺寸："+size_text(stock)+(f"（{layout}）" if layout else ""))
     elif layout is not None:
         raise ValueError("有拼版标记时须同时提供上机尺寸。")
     th = part.get("thickness_mm") or part.get("wall_mm")
     material = spec.get("material") or part.get("material") or ""
     if th and material:
         material += "，厚 " + fmt(th) + " mm"
-    elif th and not formed:
-        values.append("实测厚度 " + fmt(th) + " mm")
+    elif th and len(sizes)==2:
+        process.append("实测厚度 " + fmt(th) + " mm")
     qty = part.get("quantity",spec.get("quantity"))
     name = spec.get("name") or part.get("name") or part["id"]
     notes = as_lines(spec.get("notes", part.get("notes")))
     quantity_text = str(qty) if qty is not None else "待填写"
     if method=="sleeve" and part.get("seam_side"):
         quantity_text += " 片/套"
-    return ["品名："+name, "规格："+values[0], *values[1:], "材质："+material,
-            "数量："+quantity_text, "备注："+"\n".join(notes)]
+    rows = ["品名："+name, "规格："+size_text(sizes), "材质："+material, "数量："+quantity_text]
+    if process:
+        rows.extend(["工艺："+process[0],*process[1:]])
+    return [*rows, "备注："+"\n".join(notes)]
 
 
 def label_overlap(dimensions):
@@ -854,7 +861,8 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
         prefix = part.get("layer_prefix") or key
         names = part.get("layers") or {s:prefix+"_"+s for s in ("CUT","FOLD","VIEW","HIDDEN","SECTION","NOTES")}
         names = {r.upper():n for r,n in names.items()}
-        if part.get("production_status")=="calculated":
+        production_geometry = part.get("production_status")=="calculated" or (part.get("trial_only") and bool(part.get("production_mm")))
+        if production_geometry:
             spec.update(name=part["name"],method=method)
             spec.pop("formed_review_only",None)
             kind = part.get("production_kind")
@@ -869,6 +877,12 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
                 spec["dimensions"] = _dimensions(source.modelspace(),names["CUT"],names["FOLD"])
             elif method=="cap":
                 spec.pop("dimensions",None)
+        if method=="native_carton" and (part.get("added_flap_slots") or part.get("tail_rounding")):
+            if not production_geometry:
+                from auto_carton import _dimensions
+                spec["dimensions"] = _dimensions(source.modelspace(),names["CUT"],names["FOLD"])
+            if part.get("added_flap_slots"):
+                spec["auto_feature_dimensions"]=True
         groups={r:geometry.get(n.upper(),[]) for r,n in names.items()}
         drawn=[]
         for role,name in names.items():
@@ -889,6 +903,8 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
             for e in entities:
                 if e.dxftype() not in ("LINE","ARC","CIRCLE","ELLIPSE","SPLINE","LWPOLYLINE","POLYLINE","TEXT","MTEXT"):
                     raise ValueError(f"{key} 视图/附注含未支持的图元 {e.dxftype()}")
+                if role=="NOTES" and e.dxftype() in ("TEXT","MTEXT") and e.plain_text().strip().upper() in VIEW_NAMES:
+                    continue
                 drawn.append(clone(space,e,names[role]))
         contour = [e for e in drawn if not flat or e.dxf.layer==names.get("CUT")]
         ext=bbox.extents(contour)
@@ -900,7 +916,8 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
             raise ValueError(f"{key} 工程图有 {len(openings)} 个闭合内切口，当前分件的来源几何有 {part['holes']} 个，请核对原模型或刀版。")
         if flat:
             features=[]
-            if method=="cap" and part.get("production_status")=="calculated":
+            cap_scores = method=="cap" and (production_geometry or part.get("trial_only") and part.get("slot_count")==4)
+            if cap_scores:
                 vertical = [e for e in groups["FOLD"] if e.dxftype()=="LINE" and abs(e.dxf.start.x-e.dxf.end.x)<1e-6]
                 if len(vertical)!=2:
                     raise ValueError(f"{key} 生产盖缺少两条外翻边中心压线。")
@@ -913,19 +930,26 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
                     dict(type="y",p1=tuple(right.vec2),p2=tuple(ends[1][1].vec2),row=1)]
                 if abs((corner1.x-right.x)-(left.x-corner0.x))>1e-6:
                     spec["dimensions"].append(dict(type="x",p1=tuple(right.vec2),p2=tuple(corner1.vec2),row=1))
-            if spec.get("auto_feature_dimensions",True):
+            if spec.get("auto_feature_dimensions",True) or cap_scores:
                 folds=[e for e in drawn if e.dxf.layer==names.get("FOLD")]
-                extra=derived(drawn,names.get("CUT"),names.get("FOLD"),ext,openings)
-                if spec.get("dimensions") and ((method=="native_carton" and spec.get("model_review")) or part.get("production_status")=="calculated"):
+                panel_dimensions = (spec.get("dimensions",[]) if method in ("carton_blank","native_carton")
+                                    and (production_geometry or part.get("added_flap_slots")) else [])
+                extra=derived(drawn,names.get("CUT"),names.get("FOLD"),ext,openings,carton_dimensions=panel_dimensions)
+                if spec.get("dimensions") and ((method=="native_carton" and spec.get("model_review")) or production_geometry):
                     # The native wall/flap intervals already locate the modeled
                     # hinges. Cross-panel pitch chains add redundant dimensions.
                     extra=[d for d in extra if d.get("feature")!="fold_position"]
-                if method=="cap" and part.get("production_status")=="calculated":
+                if cap_scores:
                     # Locate scores by their centre lines. One slot width plus the
                     # centre spacing already determines the clear gap and margins.
                     slot_width = next((d for d in extra if d.get("feature")=="slot_width"), None)
                     extra = [slot_width] if slot_width else []
                 features=opening_dimensions(openings,folds)+extra
+            if part.get("slot_dimensions"):
+                measured_widths={round(abs(d["p2"][0]-d["p1"][0]),5) for d in part["slot_dimensions"]}
+                features=[d for d in features if not (d.get("feature")=="slot_width" and d["type"]=="x"
+                          and round(abs(d["p2"][0]-d["p1"][0]),5) in measured_widths)]
+                features.extend(part["slot_dimensions"])
             if part.get("profile_front"):
                 features.extend(projection_dimensions(part,drawn,names))
         else:
@@ -933,23 +957,19 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
         part_warnings = as_lines(part.get("warnings"))
         if checks["cut_nodes_with_degree_other_than_two"]:
             part_warnings.append("刀线存在开口或分叉节点，需复核轮廓。")
-        if method in ("sleeve","cap") and part.get("production_status")!="calculated" and not (part.get("template_confirmed") and part.get("compensation_recorded")):
+        if method in ("sleeve","cap") and not (part.get("trial_only") or production_geometry or
+                                               part.get("template_confirmed") and part.get("compensation_recorded")):
             part_warnings.append("名义展开，折压补偿及接头工艺待核。")
         view_labels=[]
         view_tops=[]
         category=part_category({**part, **spec})
         for view in part.get("views",[]):
-            if "origin_mm" in view and "size_mm" in view and not groups.get("NOTES"):
+            if view.get("view")=="section" and "offset_from_min_mm" in view and not groups.get("NOTES"):
                 vx,vy=view["origin_mm"]; vw,vh=view["size_mm"]
-                labelname=view.get("view") or view.get("name","")
-                labelname={"FRONT":"主视","TOP":"俯视","RIGHT":"右视","SECTION":"剖视",
-                           "ISOMETRIC":"轴测总视图"}.get(labelname.upper(),labelname)
-                if labelname=="剖视" and "offset_from_min_mm" in view:
-                    datum={"x":"左端","y":"前端","z":"底面"}[view["axis"]]
-                    labelname=f"剖视（距{datum} {fmt(view['offset_from_min_mm'])} mm）"
-                if labelname:
-                    view_labels.append(plain_text(space,labelname,(vx+vw/2,vy+vh+h*.33),h*.65,"INFO",TextEntityAlignment.CENTER))
-                    view_tops.append(vy+vh)
+                datum={"x":"左端","y":"前端","z":"底面"}[view["axis"]]
+                labelname=f"剖视（距{datum} {fmt(view['offset_from_min_mm'])} mm）"
+                view_labels.append(plain_text(space,labelname,(vx+vw/2,vy+vh+h*.33),h*.65,"INFO",TextEntityAlignment.CENTER))
+                view_tops.append(vy+vh)
         prior = previous.get(key,{}) if previous else {}
         paper_text=prior.get("dimension_target_paper_mm",6.5)
         dim_h=prior.get("dimension_text_height_mm",1.55*h)
@@ -959,7 +979,10 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
         dimension_geometry=[e for e in drawn if e.dxf.layer!=names.get("ISO")]
         # Geometry and note text stay fixed while trying different heights for labels.
         outline_bounds=bbox.extents(drawn)
-        rows,note_width,note_height,note_extent=note_layout(sheet_notes(part,spec,method,ext))
+        sizes,size_basis=part_specification(part,spec,method,ext)
+        if not sizes:
+            part_warnings.append("成型规格缺少完整的长宽高。")
+        rows,note_width,note_height,note_extent=note_layout(sheet_notes(part,spec,method,sizes))
         # Keep an unresolved dense sheet readable when none of the attempted
         # sizes removes the conflict; the collision remains in its report.
         height_floor = 3.5*max(outline_bounds.size.x/(297-28-7-note_width),outline_bounds.size.y/(196-47))
@@ -971,7 +994,8 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
                     label.set_placement((anchor.x,top+.9*label.dxf.height),align=TextEntityAlignment.CENTER)
             try:
                 dims,sources,placements=add_dimensions(space,spec.get("dimensions",[]),dimension_geometry,ext,dim_h,flat,features,openings,part.get("views",[]),
-                                                       native_hinges=method=="native_carton" and spec.get("model_review") is True)
+                                                       native_hinges=method=="native_carton" and spec.get("model_review") is True,
+                                                       places=5 if production_geometry or part.get("trial_only") else 1)
             except RadiusClearanceError:
                 # A larger numeral may fail in an arc pocket even though its
                 # previously rendered size fits. Keep all original dimensions.
@@ -1031,6 +1055,7 @@ def compose_sheets(source,report,job,title_values,minimum_heights=None,previous=
         title=draw_frame(space,x,width,height,bool(job.get("title_labels",True)),title_values,
                          len(sheets)+1,len(report["parts"]))
         sheets.append({"id":key,"method":method,"part_category":category,
+            "specification_mm":sizes,"specification_basis":size_basis,
             "source_solids":part.get("source_solids",[]),
             **({"cut_openings":[{"bounds_mm":[o["bounds"].extmin.x, o["bounds"].extmin.y,
                                              o["bounds"].extmax.x, o["bounds"].extmax.y]} for o in openings]}

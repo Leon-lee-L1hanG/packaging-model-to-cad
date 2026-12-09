@@ -7,7 +7,7 @@ import ezdxf
 from ezdxf import bbox
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from draft_sheets import draft_sheets_with_readback, draw_frame
+from draft_sheets import draft_sheets_with_readback, draw_frame, part_specification, sheet_notes
 from part_categories import part_category
 from sheet_frames import MAX_FRAME_RATIO, reframe_sheets
 
@@ -42,6 +42,19 @@ def old_drawing():
 
 
 class RowLayouts(unittest.TestCase):
+    def test_formed_specification_uses_assembly_dimensions_even_for_one_blank(self):
+        part={"id":"carton","blank_size_mm":[1024,560],"production_mm":[312,216,275],
+              "formed_size_mm":[325,235,289],"production_status":"review"}
+        for job,wanted in (({}, "325*235*289"),({"formed_size_mm":[310,220,275]}, "310*220*275")):
+            size,basis=part_specification(part,job,"native_carton",None)
+            self.assertTrue(basis)
+            self.assertEqual(sheet_notes(part,job,"native_carton",size)[1],"规格："+wanted)
+        del part["formed_size_mm"]
+        size,_=part_specification(part,{},"native_carton",None)
+        self.assertEqual(sheet_notes(part,{},"native_carton",size)[1],"规格：")
+        with self.assertRaises(ValueError):
+            part_specification(part,{"formed_size_mm":[1024,560]},"native_carton",None)
+
     def test_manufacturing_note_is_right_of_drawing_in_model_and_paper(self):
         doc, sheets = old_drawing()
         for sheet in sheets:
@@ -185,16 +198,15 @@ class RowLayouts(unittest.TestCase):
                 self.assertEqual(len(paper.query('*[layer=="PALLET_BOM"]')),len(model.query('*[layer=="PALLET_BOM"]')))
                 self.assertGreater(len(paper.query('*[layer=="PALLET_BOM"]')),0)
 
-    def test_paper_view_names(self):
+    def test_reframe_removes_plain_view_names_from_model_and_paper(self):
         doc, sheets = old_drawing()
         for e in doc.modelspace().query('TEXT[layer=="INFO"]'):
             e.dxf.text = "主视"
             e.dxf.height = .8
         for s in reframe_sheets(doc, sheets):
             layout = doc.layouts.get(s["paper_layout"]["name"])
-            text, = layout.query('TEXT[layer=="INFO"]')
-            height = 2.5 if s["part_category"]!="carton" else .8*s["paper_layout"]["paper_per_model_mm"]
-            self.assertAlmostEqual(text.dxf.height, height)
+            self.assertFalse(layout.query('TEXT[layer=="INFO"]'))
+        self.assertFalse(doc.modelspace().query('TEXT[layer=="INFO"]'))
 
     def test_keep_mixed_frames_coordinated_without_scaling_model_geometry(self):
         doc,initial = old_drawing()

@@ -12,7 +12,7 @@ import ezdxf
 from ezdxf import bbox
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from production_native import _axis_map, _measure_enclosure, _moved_section, reshape_native
+from production_native import _axis_map, _measure_enclosure, _moved_section, native_slots, reshape_native
 from test_production_sizes import invented_profile
 
 
@@ -21,12 +21,12 @@ def rectangle(x0, y0, x1, y1):
     return cq.Face.makeFromWires(path.val())
 
 
-def invented_blank(ends):
+def invented_blank(ends, widths=(91,41,91,41)):
     # Four walls and independent side flaps, with just one physical hand slot.
     panels = [rectangle(0, 4, 15, 56)]
     scores = []
     x = 15
-    for i, width in enumerate((91, 41, 91, 41)):
+    for i, width in enumerate(widths):
         wall = rectangle(x, 0, x+width, 60)
         if i == 0:
             hole = cq.Workplane("XY", origin=(x+width/2, 30, 0)).slot2D(13, 5).val()
@@ -34,7 +34,7 @@ def invented_blank(ends):
         panels.append(wall)
         low, high = (4, 56) if i==0 else (0, 60)
         scores.append(((x, low), (x, high)))
-        for y0, y1, score in ((-20, 0, 0), (60, 80, 60))[:ends]:
+        for y0, y1, score in ((-20, 0, 0), (60, 77.25, 60))[:ends]:
             panels.append(rectangle(x+2, y0, x+width-2, y1))
             scores.append(((x+2, score), (x+width-2, score)))
         x += width
@@ -43,6 +43,59 @@ def invented_blank(ends):
 
 
 class NativeCompensationTest(TestCase):
+    def test_review_rounds_only_a_measured_terminal_setback(self):
+        form = dict(datum="inner",dimensions_mm=[90,40,60])
+        spec = dict(_production_profile=None,_production_material=None,production_input=form)
+        shape,scores,panels = invented_blank(2,(91,41,91,38.5))
+        adjusted,plan = reshape_native(shape,scores,panels,[],spec,"FEFCO 0201",2.4)
+        face,hinges = adjusted[0]
+        record = plan["tail_rounding"]
+        self.assertEqual((record["model_tail_mm"],record["drawn_tail_mm"]),(38.5,39))
+        self.assertEqual(plan["status"],"review")
+        self.assertEqual(len(face.innerWires()),1)
+        self.assertAlmostEqual(face.BoundingBox().xlen-shape.BoundingBox().xlen,.5)
+        original_vertical = sorted(a[0] for a,b in scores if a[0]==b[0])
+        self.assertEqual(sorted(a[0] for a,b in hinges if a[0]==b[0]),original_vertical)
+        for tail,kind in ((41,"0201"),(38.25,"0201"),(40.5,"0203")):
+            unchanged,folds,pieces=invented_blank(2,(91,41,91,tail))
+            with self.assertRaisesRegex(ValueError,"缺少本机"):
+                reshape_native(unchanged,folds,pieces,[],spec,"FEFCO "+kind,2.4)
+
+    def test_existing_throats_and_holes_override_local_slot(self):
+        stock,scores,_ = invented_blank(2)
+        spec = dict(_default_slot_mm=8.25,process={"slot_mm":9})
+        cut,adjusted,info = native_slots(stock,scores,spec,"FEFCO 0201")
+        self.assertEqual((info["slot_source"],info["slot_count"],info["slot_mm"]),("model_flat",6,4))
+        self.assertTrue(info["machine_hold_reasons"])
+        self.assertEqual(len(cut.innerWires()),1)
+        self.assertAlmostEqual(cut.Area(),stock.Area())
+        self.assertEqual(adjusted,scores)
+
+    def test_butting_flaps_need_real_hinges_and_a_clear_cut_to_the_edge(self):
+        stock=rectangle(0,0,100,47)
+        scores=[((10,10),(10,37)),((55,10),(55,37)),((10,10),(55,10)),
+                ((55,10),(100,10)),((10,37),(55,37)),((55,37),(100,37))]
+        spec=dict(_default_slot_mm=8.25)
+        cut,adjusted,info=native_slots(stock,scores,spec,"FEFCO 0201")
+        self.assertEqual((info["slot_count"],info["slot_source"]),(2,"local_default"))
+        self.assertAlmostEqual(stock.Area()-cut.Area(),2*10*8.25)
+        self.assertAlmostEqual(adjusted[3][0][0]-adjusted[2][1][0],8.25)
+        for family in ("套装","围框"):
+            keep,_,res=native_slots(stock,scores,spec,family)
+            self.assertAlmostEqual(keep.Area(),stock.Area())
+            self.assertEqual(res["slot_source"],"review")
+        keep,_,res=native_slots(stock,scores,spec,"FEFCO 0201",verified=True)
+        self.assertAlmostEqual(keep.Area(),stock.Area())
+        self.assertFalse(res.get("added_flap_slots"))
+        keep,_,res=native_slots(stock,scores[:2],spec,"围框")
+        self.assertEqual(res,{})
+        hole=cq.Workplane("XY",origin=(55,4,0)).circle(2).val()
+        with_hole=cq.Face.makeFromWires(stock.outerWire(),[hole])
+        keep,_,res=native_slots(with_hole,scores,spec,"FEFCO 0201")
+        self.assertEqual(len(keep.innerWires()),1)
+        self.assertEqual(res["slot_count"],1)
+        self.assertEqual(res["unresolved_slot_locations"],1)
+
     def test_split_has_two_left_tabs_and_only_real_hole(self):
         shape, scores, panels = invented_blank(2)
         profile = invented_profile()
@@ -50,6 +103,7 @@ class NativeCompensationTest(TestCase):
         spec = dict(_production_profile=profile, _production_material="Q-test",
                     production_input=dict(datum="inner", dimensions_mm=[90, 40, 60]))
         pieces, plan = reshape_native(shape, scores, panels, [], spec, "FEFCO 0201", 2.4)
+        self.assertEqual(plan["flap_basis"],"measured")
         self.assertEqual([len(face.innerWires()) for face, _ in pieces], [1, 0])
         for (face, scores), expected in zip(pieces, plan["pieces"], strict=True):
             vertical = sorted(a[0] for a,b in scores if a[0]==b[0])
@@ -60,6 +114,9 @@ class NativeCompensationTest(TestCase):
             self.assertAlmostEqual(box.xmax-vertical[1],plan["production_mm"][1]-plan["end_trim_mm"])
             self.assertAlmostEqual(box.xlen,expected["blank_size_mm"][0])
             self.assertAlmostEqual(box.ylen,expected["blank_size_mm"][1])
+            flap_scores=sorted(set(a[1] for a,b in scores if a[1]==b[1]))
+            self.assertAlmostEqual(flap_scores[0]-box.ymin,20)
+            self.assertAlmostEqual(box.ymax-flap_scores[-1],17.25)
         hand_slot = pieces[0][0].innerWires()[0].BoundingBox()
         self.assertAlmostEqual(hand_slot.xlen, 13)
         self.assertAlmostEqual(hand_slot.ylen, 5)
@@ -141,6 +198,27 @@ def single_end_step(work, upper):
 
 
 class NativeDrawingTest(TestCase):
+    def test_model_flat_slot_gets_one_dimension_with_an_unmapped_named_grade(self):
+        from auto_job import auto_draw
+        from draw import build
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,PACKAGING_CAD_CONFIG_DIR=tmp):
+            work=Path(tmp)
+            single_end_step(work,True)
+            (work/"production-profile.json").write_text(json.dumps(invented_profile()),encoding="utf8")
+            result=auto_draw(Namespace(source=work/"Closed.step",flat=work/"Plano.step",output=work/"auto.dxf",acad=None,oda=None))
+            jobfile=Path(result["job"])
+            job=json.loads(jobfile.read_bytes())
+            next(p for p in job["parts"] if p["method"]=="native_carton")["auto_feature_dimensions"]=False
+            jobfile.write_text(json.dumps(job),encoding="utf8")
+            out=work/"review.dxf"
+            review=build(Namespace(step=Path(result["step"]),job=jobfile,output=out,acad=None,oda=None,machine_paths=None))
+            part,=review["production_parts"]
+            self.assertEqual(part["production_status"],"review")
+            self.assertIn("已有材料描述",part["production_reason"])
+            self.assertEqual(part["slot_source"],"model_flat")
+            dims=ezdxf.readfile(out).modelspace().query("DIMENSION")
+            self.assertEqual(sum(abs(d.get_measurement()-part["slot_mm"])<1e-6 for d in dims),1)
+
     def test_automatic_split_single_end_dimensions_and_redelivery(self):
         from auto_job import auto_draw
         from draw import verify_delivery

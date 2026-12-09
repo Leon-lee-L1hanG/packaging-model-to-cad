@@ -4,6 +4,10 @@
 
 ## 同事在豆包安装或看样
 
+带版本检查的技能在调用时读取 GitHub 最新正式版，发现新版会显示发行页。只想查更新时可对豆包说“检查包装 CAD 技能更新”。临时断网仍可使用已安装的技能。
+
+维护者在源码仓库中可用 `python tools/package_skill.py output` 构建两个本地安装包。准备正式发行时，先把根目录 `VERSION` 改成对应的正式版本号，再用 `--release-tag v主.次.修订` 核对标签。该命令只生成 ZIP。
+
 在豆包「插件 · 技能 · 伙伴 → 技能 → 添加 → 上传技能」选择豆包 ZIP，可将技能装在账号里。团队可转发同一安装包。只需临时看样时，也可把 ZIP 附在「工作」对话并发送下面这句话。安装和看现成样图都无需准备 CAD 运行环境。[下载豆包技能 ZIP](https://github.com/Leon-lee-L1hanG/packaging-model-to-cad/releases/latest/download/packaging-model-to-cad-doubao.zip)
 
 > 请在当前任务使用附件中的 packaging-model-to-cad，把随包的示例 DWG 和 DXF 原文件发给我。

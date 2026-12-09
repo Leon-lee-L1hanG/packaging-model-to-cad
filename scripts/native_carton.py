@@ -180,7 +180,8 @@ def draw_native_carton(drawing, spec, folded, layers, job_dir, family):
         raise ValueError("平展 STEP 在读取期间已变更。")
     records = [(face,folds)]
     metadata = {}
-    if "_production_profile" in spec and process.get("confirmed") is not True:
+    check_reference = process.get("confirmed") is True and (not spec.get("_trial_only") or bool(process.get("dieline_dxf")))
+    if "_production_profile" in spec and not check_reference:
         from production_native import reshape_native
         from OCP.StdFail import StdFail_NotDone
         from OCP.Standard import Standard_Failure, Standard_ConstructionError, Standard_DomainError
@@ -191,10 +192,17 @@ def draw_native_carton(drawing, spec, folded, layers, job_dir, family):
         except (RuntimeError, StdFail_NotDone, Standard_Failure, Standard_ConstructionError, Standard_DomainError):
             metadata.update(production_status="review",production_reason="按工艺尺寸重建原生边界失败，需核对本件生产刀线。")
         else:
-            metadata.update(production_status="calculated",production_reason="",
-                            production_mm=sizes["production_mm"],applied_inner_mm=sizes["inner_mm"])
+            if sizes["status"]=="review":
+                metadata.update(production_status="review",production_reason=sizes["reason"],tail_rounding=sizes["tail_rounding"])
+            else:
+                metadata.update(production_status="calculated",production_reason="",
+                                production_mm=sizes["production_mm"],applied_inner_mm=sizes["inner_mm"])
+                if "flap_basis" in sizes:
+                    metadata["flap_basis"] = sizes["flap_basis"]
     reports = []
     for page,(profile,creases) in enumerate(records):
+        from production_native import native_slots
+        profile,creases,slots = native_slots(profile,creases,spec,family,verified=check_reference)
         target = drawing
         if page:
             from cadquery.occ_impl.exporters.dxf import DxfDocument
@@ -210,10 +218,12 @@ def draw_native_carton(drawing, spec, folded, layers, job_dir, family):
                 "area_mm2":profile.Area(),"thickness_mm":first.zlen,"flat_step_sha256":process["flat_step_sha256"],
                 "flat_indices":indices,"rigid_residuals_mm3":residuals,"hinges":len(creases),"template_confirmed":False,
                 "process_basis":source_note(process["basis"]),"basis":"按同版平展逐板核对刚体几何，中面联合取刀线，成对铰轴取模型折位。",
-                **metadata}
+                **metadata,**slots}
         if info.get("production_status")=="calculated":
             info.update(basis="按成型内外面实测及本机工艺绘各片生产刀边与压线，保留原槽口和各自的孔型。")
-        if process.get("confirmed") is True:
+        if info.get("tail_rounding"):
+            info.update(basis="按原生平展绘核对图，末片已有退让按半毫米调整凑整，生产尺寸待核。")
+        if check_reference:
             verified = checked_input(job_dir,process,"dieline_dxf",{".dxf"})
             check_dieline(verified,target,layers)
             if digest(verified)!=process["dieline_dxf_sha256"].lower():

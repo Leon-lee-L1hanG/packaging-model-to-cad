@@ -11,6 +11,8 @@ from part_categories import category_from_note, part_category
 
 PAPER_W, PAPER_H = 297., 210.
 MAX_FRAME_RATIO = 1.65
+VIEW_NAMES = {"主视","主视图","俯视","俯视图","右视","右视图","轴测","轴测图","轴测总视图",
+              "FRONT","TOP","RIGHT","ISOMETRIC"}
 
 
 def _groups(doc, sheets):
@@ -127,6 +129,11 @@ def reframe_sheets(doc, sheets, *, keep_ids=None, minimum_frame_mm=None):
     for key in keys:
         s = by_id[key]
         entities = groups[key]
+        for entity in list(entities):
+            if (entity.dxftype()=="TEXT" and entity.dxf.layer=="INFO" and
+                    entity.plain_text().strip().upper() in VIEW_NAMES):
+                groups[key].remove(entity)
+                doc.modelspace().delete_entity(entity)
         notes = [e for e in entities if e.dxf.layer=="INFO" and e.dxftype()=="MTEXT"]
         if len(notes)!=1:
             raise ValueError(f"{key} 图形旁需有一个可编辑的制造说明文本。")

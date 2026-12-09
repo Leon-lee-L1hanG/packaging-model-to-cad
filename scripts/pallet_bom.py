@@ -201,9 +201,7 @@ def make_pallet_bom(spec, solids, same_shape, components=()):
 
 
 def _cells(row):
-    spec="×".join(f"{x:g}" for x in row["size_mm"]) if row["size_mm"] else ""
-    if not spec and not row["remark"]:
-        spec="规格待核"
+    spec="*".join(f"{x:.5f}".rstrip("0").rstrip(".") for x in row["size_mm"]) if row["size_mm"] else ""
     return (str(row["item"]),row["code"],row["name"],
             str(row["quantity"]) if row["quantity"] is not None else "",
             row["material"]," ".join(filter(None,(spec,row["remark"]))))

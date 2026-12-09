@@ -102,6 +102,8 @@ def main():
     parser.add_argument("destination", type=Path, nargs="?", help="按已有工单重画时指定的成果目录")
     parser.add_argument("--flat", type=Path, help="自动模式可附同版箱体的原生平展 STEP")
     args = parser.parse_args()
+    from check_update import notify_update
+    notify_update()
     if args.step.is_dir():
         if args.destination or args.flat:
             parser.error("目录模式只接受输入和成果两个目录；同版平展命名为 模型名-flat.step。")

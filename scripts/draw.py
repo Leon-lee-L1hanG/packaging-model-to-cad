@@ -215,10 +215,11 @@ def build(args, *, versioned=False):
                     raise
     result = {"drawing": str(target), "report": str(report), "sheets": len(sheet_info["sheets"]),
               "native_dimensions": sheet_info["native_dimensions"]}
-    cartons = [{k:part[k] for k in ("id","name","production_status","production_reason","machine_hold_reasons") if part.get(k)}
+    cartons = [{k:part[k] for k in ("id","name","production_status","production_reason","flap_basis",
+                                    "slot_source","slot_mm","slot_widths_mm","slot_count","trial_only","trial_basis","machine_hold_reasons") if part.get(k)}
                for part in geom_info["parts"] if part.get("production_status")]
     if cartons:
-        pending = sum(p["production_status"]=="review" for p in cartons)
+        pending = sum(p["production_status"]=="review" or p.get("flap_basis")=="reference" for p in cartons)
         result.update(production_status="review" if pending==len(cartons) else "partial" if pending else "ready_dimensions",
                       production_parts=cartons)
     unresolved = [row for row in geom_info.get("excluded_parts", [])
@@ -312,11 +313,14 @@ def main():
     profile.add_argument("--clear", dest="removals", metavar="字段", action="append",
                          default=[], help="清空一个已保存的字段；可重复使用。")
     args = parser.parse_args()
+    from check_update import notify_update
+    notify_update()
     if args.command == "production-sizes":
         from production_sizes import calculate_production, load_production_profile
         computed = calculate_production(load_production_profile(),args.kind,args.material,args.dimensions,
                                         datum=args.datum,body_thickness_mm=args.body_thickness)
-        result = {k:computed[k] for k in ("status","reason","production_mm","pieces","stock_warning") if k in computed}
+        result = {k:computed[k] for k in ("status","reason","production_mm","pieces","stock_warning",
+                                          "flap_basis","machine_hold_reasons") if k in computed}
     elif args.command == "auto":
         from auto_job import auto_draw
         result = auto_draw(args)

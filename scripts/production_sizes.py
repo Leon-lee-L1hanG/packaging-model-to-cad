@@ -96,7 +96,11 @@ def _dimensions(rule, thickness, dimensions, datum, body_thickness, is_cap):
         _positive(sides, "围框内长宽")
         depth = dimensions[2] if dimensions[2] is not None else rule.get("default_inner_height_mm")
         inner = [side + body_t * k + g for side, k, g in zip(sides, fit_t, gap)]
-        inner.append(_number(depth, "盖内深"))
+        depth_basis = rule.get("body_cap_height_basis", "inner")
+        if depth_basis not in ("inner", "production"):
+            raise ValueError("配套盖高应明确为内深或生产折深。")
+        depth = _number(depth,"配套盖高")
+        inner.append(depth - press_t[2]*thickness if depth_basis=="production" else depth)
     else:
         if datum not in ("inner", "outer", "production"):
             raise ValueError("须明确测量基准 inner、outer、production 或 body_inner。")
@@ -110,14 +114,8 @@ def _dimensions(rule, thickness, dimensions, datum, body_thickness, is_cap):
     return inner, outer, production
 
 
-def _flap(rule, material, inner_width, thickness):
-    base = inner_width * _number(rule.get("flap_width_factor"), "flap_width_factor")
-    use_allowance = rule.get("use_material_flap_allowance", False)
-    if not isinstance(use_allowance, bool):
-        raise ValueError("use_material_flap_allowance 须为布尔值。")
-    allowance = material.get("flap_allowance_mm") if use_allowance else None
-    if allowance is None:
-        return base + thickness * _number(rule.get("flap_thickness_factor"), "flap_thickness_factor")
+def _half_flap_with_allowance(inner_width, allowance):
+    base = inner_width / 2
     low, high = _vector(allowance, 2, "flap_allowance_mm")
     if low < 0 or high < low:
         raise ValueError("摇盖允许加量范围无效。")
@@ -129,14 +127,35 @@ def _flap(rule, material, inner_width, thickness):
     return float(rounded)
 
 
+def rounded_tail(span, trim):
+    """Allow a half-millimetre adjustment to an existing, positive end reduction."""
+    remaining = span - trim
+    if trim <= 0 or remaining <= 0:
+        return remaining
+    # The CAD hinge solver merges coincident coordinates within 0.00001 mm.
+    nearest = round(remaining)
+    if 0 < nearest < span and abs(remaining - nearest) <= 1e-5:
+        return float(nearest)
+    whole = math.floor(remaining)
+    if abs(remaining - whole - .5) > 1e-5:
+        return remaining
+    # Keep more material when both integers still leave a shortened panel.
+    for candidate in (whole + 1, whole):
+        if 0 < candidate < span - EPS:
+            return float(candidate)
+    return remaining
+
+
 def calculate_production(profile, kind, material, dimensions_mm, *, datum="inner",
-                         body_thickness_mm=None, pieces=None, seam_mm=None, flap_ends=2):
+                         body_thickness_mm=None, pieces=None, seam_mm=None, flap_ends=2,
+                         measured_flaps_mm=None, short_side_first=False):
     """Calculate each blank independently; review results must not drive a machine.
 
     For body_inner the input is the supporting sleeve's clear length and width, plus
-    the cap's own inside depth (None requests its local default). A supplied seam
+    the cap depth in the configured inner or production datum (None uses its default). A supplied seam
     measurement is used only if the material table lacks a seam. 'production' inputs
     are untrimmed nominal score spans; a completed die never needs this conversion.
+    A same-version flat supplies the extension beyond each end of the body band.
     """
     try:
         if not isinstance(profile, dict) or type(profile.get("schema_version")) is not int or profile["schema_version"] != 1:
@@ -163,38 +182,64 @@ def calculate_production(profile, kind, material, dimensions_mm, *, datum="inner
         is_cap = kind in ("top_cap", "bottom_cap")
         inner, outer, press = _dimensions(rule, thickness, dimensions_mm, datum, body_thickness_mm, is_cap)
         length, width, height = press
+        flap_info = {}
         if pieces is not None and (type(pieces) is not int or pieces not in (1, 2)):
             raise ValueError("当前接头规则只支持一片或两片。")
         if is_cap:
             if pieces == 2:
                 raise ValueError("多片盖需要独立的接头与开槽依据。")
-            _positive([height - trim], "盖末段")
+            last_flap = rounded_tail(height, trim)
+            if last_flap != height - trim:
+                trim = height - last_flap
+            _positive([last_flap], "盖末段")
             seam, flap = 0., height
             nominal = [length + 2 * flap, width + 2 * flap]
-            blanks = [dict(panel_spans_mm=[length, width], last_flap_mm=flap-trim,
+            blanks = [dict(panel_spans_mm=[length, width], last_flap_mm=last_flap,
                            blank_size_mm=[nominal[0]-trim, nominal[1]])]
         else:
             configured = board.get("seam_mm")
             seam = _number(seam_mm if configured is None else configured, "seam_mm")
             _positive([seam], "钉条")
             flap = 0.
-            ends = 0
+            depths = []
             if kind != "sleeve":
                 if type(flap_ends) is not int or flap_ends not in (1, 2):
                     raise ValueError("箱体摇盖的端数须依据模型指定。")
-                ends = flap_ends
-                flap = _flap(rule, board, inner[1], thickness)
-                _positive([flap], "摇盖")
-            blank_height = height + ends * flap
+                if measured_flaps_mm is not None:
+                    depths = _vector(measured_flaps_mm,flap_ends,"实测摇盖")
+                    flap_info["flap_basis"] = "measured"
+                elif kind == "full_box":
+                    return dict(status="review", reason="全页箱摇盖深度需要同版平展或本件已核的工艺尺寸。",
+                                production_mm=press, inner_mm=inner, outer_mm=outer, thickness_mm=thickness)
+                else:
+                    use_allowance = rule.get("use_material_flap_allowance",True)
+                    if not isinstance(use_allowance,bool):
+                        raise ValueError("use_material_flap_allowance 须为布尔值。")
+                    allowance = board.get("flap_allowance_mm") if use_allowance else None
+                    if allowance is None:
+                        depth = width / 2
+                        flap_info.update(flap_basis="reference",machine_hold_reasons=[
+                            "摇盖按生产宽的一半画参考尺寸，须以同版平展或本件工艺核对。"])
+                    else:
+                        depth = _half_flap_with_allowance(inner[1],allowance)
+                        flap_info["flap_basis"] = "allowance"
+                    depths = [depth] * flap_ends
+                _positive(depths, "摇盖")
+                flap = max(depths)
+            blank_height = height + sum(depths)
             nominal = [seam + 2 * (length + width), blank_height]
             split = any(size > limit + EPS for size, limit in zip(nominal, limits))
             if split and pieces == 1:
                 raise ValueError("未扣减的整张生产展开超出本机板幅，不能指定为一片。")
             count = pieces if pieces is not None else (2 if split else 1)
             blanks = []
+            pair = [width, length] if short_side_first else [length, width]
+            last_panel = rounded_tail(pair[-1], trim)
+            if last_panel != pair[-1] - trim:
+                trim = pair[-1] - last_panel
             for _ in range(count):
-                spans = [length, width] * (2 if count == 1 else 1)
-                spans[-1] -= trim
+                spans = pair * (2 if count == 1 else 1)
+                spans[-1] = last_panel
                 _positive(spans, "箱面末段")
                 blanks.append(dict(panel_spans_mm=spans, blank_size_mm=[seam + sum(spans), blank_height]))
         too_large = any(any(size > limit + EPS for size, limit in zip(part["blank_size_mm"], limits))
@@ -202,6 +247,6 @@ def calculate_production(profile, kind, material, dimensions_mm, *, datum="inner
         warning = "分件生产展开仍超出本机板幅，需核对排料及接头。" if too_large else ""
         return dict(status="review" if warning else "calculated", reason=warning, stock_warning=warning,
                     inner_mm=inner, outer_mm=outer, production_mm=press, thickness_mm=thickness,
-                    seam_mm=seam, flap_mm=flap, end_trim_mm=trim, pieces=blanks, one_piece_size_mm=nominal)
+                    seam_mm=seam, flap_mm=flap, end_trim_mm=trim, pieces=blanks, one_piece_size_mm=nominal, **flap_info)
     except ValueError as error:
         return dict(status="review", reason=str(error))

@@ -5,9 +5,12 @@ import unittest
 
 import cadquery as cq
 import ezdxf
+from ezdxf import bbox
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 from auto_carton import _dimensions, carton_groups, carton_row
+from drafting_features import derived
+from draft_sheets import linear
 from step_inventory import read_solids
 
 
@@ -27,6 +30,39 @@ def panels():
 
 
 class AutomaticCartonTest(unittest.TestCase):
+    def test_slot_width_once_for_score_centred_slots_and_location_for_offset_slots(self):
+        for shifted in (False, True):
+            with self.subTest(shifted=shifted):
+                doc=ezdxf.new()
+                doc.styles.new("SHEET_DIM_TEXT")
+                space=doc.modelspace()
+                centers = (28.,59.)
+                cuts = [(0,0)]
+                folds = []
+                for x in centers:
+                    a=x-1.625
+                    b=x+1.625
+                    cuts.extend([(a,0),(a,8),(b,8),(b,0)])
+                    score=x+.5 if shifted and x==centers[0] else x
+                    folds.append(space.add_line((score,8),(score,32),dxfattribs={"layer":"FOLD"}))
+                cuts.extend([(91,0),(91,32),(0,32)])
+                knife=[space.add_line(a,b,dxfattribs={"layer":"CUT"}) for a,b in zip(cuts,cuts[1:]+cuts[:1])]
+                dims=[{"type":"x","p1":(0,0),"p2":e.dxf.start} for e in folds]
+                dims.append({"type":"y","p1":(0,0),"p2":(0,8),"feature":"flap"})
+                bounds=bbox.extents(knife)
+                details=derived([*knife,*folds],"CUT","FOLD",bounds,[],carton_dimensions=dims)
+                features=[d["feature"] for d in details]
+                if shifted:
+                    self.assertIn("slot_clear_gap",features)
+                    continue
+                self.assertNotIn("slot_clear_gap",features)
+                self.assertNotIn("slot_edge_margin",features)
+                self.assertNotIn("slot_depth",features)
+                width,=[s for s in details if s["feature"]=="slot_width"]
+                dim=linear(space,width["p1"],width["p2"],"x","bottom",1,bounds,2,knife,places=5)
+                self.assertAlmostEqual(dim.get_measurement(),3.25)
+                self.assertIn("3.25",[e.plain_text() for e in dim.get_geometry_block().query("MTEXT TEXT")])
+
     def test_distinct_flap_depth_and_wall_span_each_have_one_dimension(self):
         drawing=ezdxf.new().modelspace()
         # Two wall widths repeat. The narrow panels have different crease elevations.

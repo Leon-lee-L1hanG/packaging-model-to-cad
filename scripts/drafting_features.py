@@ -86,10 +86,14 @@ def aligned_endpoint(p,geometry):
     raise ValueError(f"斜向尺寸取点 {p} 未对应到实际图元的端点。")
 
 
-def derived(geometry, cut_layer, fold_layer, ext, openings):
+def derived(geometry, cut_layer, fold_layer, ext, openings, *, carton_dimensions=()):
     cut=[e for e in geometry if e.dxf.layer==cut_layer]
     fold=[e for e in geometry if e.dxf.layer==fold_layer and e.dxftype()=="LINE"]
     creases=[(Vec2(e.dxf.start),Vec2(e.dxf.end)) for e in fold]
+    wall_x = {round(s[p][0],5) for s in carton_dimensions if s["type"]=="x" for p in ("p1","p2")}
+    flap_depths = {round(abs(s["p1"][1]-s["p2"][1]),5) for s in carton_dimensions if s.get("feature")=="flap"}
+    score_ends = {(round(a.x,5),round(p.y,5)) for a,b in creases if abs(a.x-b.x)<TOL and round(a.x,5) in wall_x
+                  for p in (a,b)}
     anchors=[p for e in cut for p in snap_points(e)]
     circles=[e for e in cut if e.dxftype()=="CIRCLE"]
     bore_circles={e for opening in openings for e in opening["edges"] if e.dxftype()=="CIRCLE"}
@@ -210,10 +214,14 @@ def derived(geometry, cut_layer, fold_layer, ext, openings):
                         add(width_axis,lip0,p,side,"slot_chamfer_run")
                         add(deep_axis,lip0,p,"left" if deep_axis==1 else "bottom","slot_chamfer_rise")
                         used_bevels.add(bevel)
-                openings.setdefault((edge,side),[]).append((p,q))
-                centered_floors.setdefault(round((x+y)/2,5),{}).setdefault(edge,set()).add(round(floor,5))
+                center = round((x+y)/2,5)
+                # A carton wall dimension already locates this slot only when
+                # the measured score actually terminates at its floor midpoint.
+                at_score = width_axis==0 and (center,round(floor,5)) in score_ends
+                openings.setdefault((edge,side),[]).append((p,q,at_score))
+                centered_floors.setdefault(center,{}).setdefault(edge,set()).add(round(floor,5))
                 depth_key=(side,round(abs(edge-floor),5))
-                if depth_key not in used_depth:
+                if depth_key not in used_depth and not (at_score and depth_key[1] in flap_depths):
                     add(deep_axis,low,lip0,"left" if deep_axis==1 else "bottom","slot_depth")
                     used_depth.add(depth_key)
         # A crease that joins the midpoints of two opposed slot floors is
@@ -229,6 +237,8 @@ def derived(geometry, cut_layer, fold_layer, ext, openings):
                 located.add(center)
         result=[s for s in result if not (s["feature"]=="fold_position" and s["type"]=="xy"[width_axis]
                 and all(round(s[p][width_axis],5) in located for p in ("p1","p2")))]
+        widths = {round(b[width_axis]-a[width_axis],5) for mouths in openings.values() for a,b,_ in mouths}
+        uniform_width_shown = False
         for (edge,side), mouths in sorted(openings.items(),key=lambda kv: kv[0][0],reverse=width_axis==1):
             edges=[p for pair in along for p in pair if abs(p[deep_axis]-edge)<TOL]
             first=min(edges,key=lambda p:p[width_axis])
@@ -239,7 +249,15 @@ def derived(geometry, cut_layer, fold_layer, ext, openings):
                 if b[width_axis]-a[width_axis]>TOL:
                     add(width_axis,a,b,side,feature)
                     result[-1]["chain"]=chain
-            for i,(start,end) in enumerate(sorted(mouths,key=lambda pair:pair[0][width_axis])):
+            if all(at_score for _,_,at_score in mouths):
+                # The panel chain fixes each centre. Clearance between slot
+                # edges is derived from those centres and the physical widths.
+                for start,end,_ in mouths:
+                    if len(widths)>1 or not uniform_width_shown:
+                        chain_dim(start,end,"slot_width")
+                        uniform_width_shown = True
+                continue
+            for i,(start,end,_) in enumerate(sorted(mouths,key=lambda pair:pair[0][width_axis])):
                 chain_dim(previous,start,"slot_edge_margin" if i==0 else "slot_clear_gap")
                 chain_dim(start,end,"slot_width")
                 previous=end

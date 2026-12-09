@@ -184,7 +184,17 @@ def source_note(value):
     return "" if note.casefold() in ("null", "none", "待核", "待确认", "未知") else note
 
 
-def blank(box, options):
+def slot_width(process, default_mm, maximum):
+    """Resolve only the width of a slot called for by this carton pattern."""
+    value = process.get("slot_mm")
+    if value is not None and value != "":
+        return design_parameter(process,"slot_mm",maximum),"work_order"
+    if default_mm is None:
+        return None,None
+    return design_parameter({"default_slot_mm":default_mm},"default_slot_mm",maximum),"local_default"
+
+
+def blank(box, options, *, default_slot_mm=None):
     a, b = box["midplane_mm"]
     h = box["outside_mm"][2]
     (a,b), spans_known = adjusted(options,"panel_spans_mm","panel_adjust_mm",[a,b])
@@ -220,7 +230,9 @@ def blank(box, options):
                               "compensation_recorded":spans_known and height_known,
                               "basis":"按成型围框核对四面，用工艺压线跨度、片高及钉条宽度绘制单张下料。"}
     (f,), flap_known = adjusted(options,"flap_mm","flap_adjust_mm",[h-box["wall_mm"]/2])
-    slot = design_parameter(options,"slot_mm", min(2*f, a, b))
+    slot,source = slot_width(options,default_slot_mm,min(2*f, a, b))
+    if slot is None:
+        raise CannotFlatten("四槽盖需本单 slot_mm 或本机 default_slot_mm。")
     w, height = a+2*f,b+2*f
     g = slot/2
     x0, x1 = f, f+a
@@ -232,7 +244,7 @@ def blank(box, options):
     fold = [((x,lo),(x,hi)) for x in (x0,x1)]
     for y in (lo,hi):
         fold.extend([((l,y),(r,y)) for l,r in ((0,x0-g),(x0+g,x1-g),(x1+g,w))])
-    return points, fold, {**info, "blank_size_mm":[w,height], "pieces_per_instance":1,"slot_mm":slot,
+    return points, fold, {**info, "blank_size_mm":[w,height], "pieces_per_instance":1,"slot_mm":slot,"slot_source":source,
                           "compensation_recorded":spans_known and flap_known,
                           "slot_depth_mm":f, "slot_count":4, "basis":"四槽直壁盖，槽宽按工艺表，压线与侧舌按所列调整量或确认尺寸生成。"}
 
@@ -425,6 +437,56 @@ def paired_sleeve_size(spec, candidates, solids, paths):
     return measure_sleeve_pair([solids[i-1] for i in own],[solids[i-1] for i in pair])
 
 
+def native_formed_size(selected, indices, names):
+    """Use the closed box walls and its physical glue-tab hinge as the LWH axes."""
+    from auto_carton import _panel_keys
+    from production_native import _plate
+    bodies = dict(zip(indices, selected, strict=True))
+    try:
+        _, tab, wall, up = _panel_keys(bodies, names)
+        side = _plate(bodies[wall])[0]
+        if abs(side.dot(up)) > 1e-6:
+            return None
+        across = up.cross(side).normalized()
+        counts = [0, 0]
+        for key, body in bodies.items():
+            if key == tab:
+                continue
+            normal = _plate(body)[0]
+            if abs(normal.dot(up)) > 1-1e-6:
+                continue
+            if abs(normal.dot(side)) > 1-1e-6:
+                counts[0] += 1
+            elif abs(normal.dot(across)) > 1-1e-6:
+                counts[1] += 1
+            else:
+                return None
+        if counts != [2, 2]:
+            return None
+        shape = cq.Compound.makeCompound(selected)
+        bounds = cq.Plane(shape.Center(), xDir=side, normal=up).toLocalCoords(shape).BoundingBox()
+        return [max(bounds.xlen,bounds.ylen), min(bounds.xlen,bounds.ylen), bounds.zlen]
+    except ValueError:
+        return None
+
+
+def foam_stock_size(shape):
+    """Measure a full rectangular backing face and the foam depth normal to it."""
+    faces = [f for f in shape.Faces() if f.geomType()=="PLANE"]
+    if not faces:
+        return None
+    face = max(faces,key=lambda f:f.Area())
+    plane = plane_for(face)
+    rim = plane.toLocalCoords(face).outerWire()
+    if not is_rectangle(rim):
+        return None
+    base = rim.BoundingBox()
+    stock = plane.toLocalCoords(shape).BoundingBox()
+    if abs(stock.xlen-base.xlen)>1e-5 or abs(stock.ylen-base.ylen)>1e-5:
+        return None
+    return [max(stock.xlen,stock.ylen), min(stock.xlen,stock.ylen), stock.zlen]
+
+
 def draw_part(drawing, spec, selected, layers, job_dir=None, carton_family=None):
     method=spec.get("method")
     category=part_category(spec)
@@ -434,7 +496,11 @@ def draw_part(drawing, spec, selected, layers, job_dir=None, carton_family=None)
     from native_carton import draw_native_carton, named_carton_body
     if "_shell_plan" in spec:
         from production_parts import shell_blank
-        return shell_blank(drawing,spec,layers,spec["production_kind"],spec["_shell_plan"])
+        plan = spec["_shell_plan"]
+        info = shell_blank(drawing,spec,layers,spec["production_kind"],plan)
+        info["formed_size_mm"] = plan["formed_size_mm"]
+        info["formed_size_basis"] = "成型壳体的实测外尺寸"
+        return info
     if method in ("cap", "sleeve", "profile") and named_carton_body(spec.get("name")):
         raise ValueError("半页箱本体须使用已核对的原生平展 native_carton 或同版刀图；仅有成型体时可选 views。")
     if method=="native_carton":
@@ -478,6 +544,10 @@ def draw_part(drawing, spec, selected, layers, job_dir=None, carton_family=None)
         assembly=body if len(selected)==1 or rotations is not None else cq.Compound.makeCompound(selected)
         info=draw_views(drawing,assembly,layers,spec.get("section") if method=="section" else None,
                         isometric=category in ("pallet","epe"))
+        if category=="epe":
+            stock = foam_stock_size(assembly)
+            if stock:
+                info.update(formed_size_mm=stock,formed_size_basis="棉件整幅矩形面的长宽及垂直于该面的总厚度")
         if rotations is not None:
             info.update(representative_rotations_z_deg=rotations,instance_residuals_mm3=residuals)
         info["pieces_per_instance"]=1
@@ -504,7 +574,8 @@ def draw_part(drawing, spec, selected, layers, job_dir=None, carton_family=None)
             if max(abs(a-b) for a,b in zip(front["size_mm"],info["blank_size_mm"]))>1e-4:
                 raise ValueError("珍珠棉加工轮廓与主视图的边界不符。")
             info.update(views=projections["views"],profile_front=True,
-                        formed_size_mm=[*info["blank_size_mm"],info["thickness_mm"]])
+                        formed_size_mm=[*sorted(info["blank_size_mm"],reverse=True),info["thickness_mm"]],
+                        formed_size_basis="棉件加工轮廓的长宽及实测厚度")
         info.update(pieces_per_instance=1,basis="从真实实体取外轮廓及内孔，按实测厚度拉伸并与原体作双向布尔差核对。")
         return info
     box=recognize_box(body)
@@ -520,7 +591,7 @@ def draw_part(drawing, spec, selected, layers, job_dir=None, carton_family=None)
     # its part name before pieces_per_instance was a process field.
     if method=="sleeve" and spec.get("name")=="两片式围框" and "pieces_per_instance" not in process:
         process={**process,"pieces_per_instance":2}
-    points,folds,info=blank(box,process)
+    points,folds,info=blank(box,process,default_slot_mm=spec.get("_default_slot_mm"))
     write_blank(drawing,points,folds,layers)
     info["holes"]=0  # These verified rectangular templates have no closed internal cuts.
     info["size_mm"]=info["blank_size_mm"]
@@ -636,20 +707,30 @@ def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
             family=check_tree_selection(spec,assembly_paths,{"closed","cerrado","成型","闭合"})
             # The profile is injected by the local runtime. Ignore reserved keys in a job.
             spec = {k:v for k,v in spec.items() if not k.startswith("_")}
+            if isinstance(profile,dict):
+                spec["_default_slot_mm"] = profile.get("default_slot_mm")
             kind = carton_kind(spec)
+            paired_inner = (paired_sleeve_size(spec,candidates,solids,assembly_paths)
+                            if spec.get("paired_sleeve_solids") and spec["method"]=="native_carton" else None)
             proc = spec.get("process") or {}
+            if type(proc.get("trial_only",False)) is not bool:
+                raise ValueError("process.trial_only 须为布尔值。")
+            trial = proc.get("trial_only") is True or bool(source_note(spec.get("trial_process")))
+            if trial:
+                spec["_trial_only"]=True
             method = spec["method"]
+            material_issue = ""
             if method in ("native_carton","sleeve","cap") or (kind and method=="views"):
                 source_labels = [spec.get("name"),family,*[names.get(i) for i in indices]]
                 for i in indices:
                     source_labels.extend(chain.from_iterable(assembly_paths.get(i, ())))
                 material = material_code(profile,spec,source_labels)
-                if method == "native_carton" and not proc.get("confirmed"):
+                if isinstance(profile,dict) and not material and source_note(spec.get("material")):
+                    material_issue = "模型或作业单已有材料描述，但未匹配到本机唯一的工艺牌号，请确认该用料对应的牌号。"
+                if method == "native_carton" and (not proc.get("confirmed") or trial and not proc.get("dieline_dxf")):
                     spec.update(_production_profile=profile,_production_material=material)
-                    if profile and material and spec.get("paired_sleeve_solids"):
-                        sizes = paired_sleeve_size(spec,candidates,solids,assembly_paths)
-                        if sizes:
-                            spec["production_input"]={"datum":"inner","dimensions_mm":sizes}
+                    if profile and material and paired_inner:
+                        spec["production_input"]={"datum":"inner","dimensions_mm":paired_inner}
                 elif (kind and method in ("sleeve","cap","views")
                       and (len(selected)==1 or (spec.get("group_basis") and all(
                           discrepancy(selected[0],s.translate(selected[0].Center()-s.Center())) <= max(1e-5,s.Volume()*1e-9)
@@ -665,6 +746,14 @@ def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
                         spec["_review_reason"] = plan["reason"]
             if spec.get("method")=="native_carton":
                 info=draw_part(drawing,spec,selected,layers,job_dir or step.parent,family)
+                if paired_inner:
+                    length,width,height=paired_inner
+                    t=info["thickness_mm"]
+                    info.update(formed_size_mm=[length+2*t,width+2*t,height],formed_size_basis="配套围框共同成型的外尺寸")
+                else:
+                    formed=native_formed_size(selected,indices,names)
+                    if formed:
+                        info.update(formed_size_mm=formed,formed_size_basis="原生成型箱体沿箱壁和接舌铰轴实测的外尺寸")
             else:
                 info=draw_part(drawing,spec,selected,layers)
             if info.get("production_status")=="calculated":
@@ -679,8 +768,10 @@ def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
                 if info.get("template_confirmed") and (info.get("compensation_recorded") or info.get("dieline_dxf_sha256")):
                     info["production_status"]="verified_drawing"
                 else:
-                    info.update(production_status="review",production_reason=spec.get("_review_reason") or
+                    info.update(production_status="review",production_reason=spec.get("_review_reason") or material_issue or
                                 "需核实本机材料、箱型、成型尺寸或同版工艺。")
+            if material_issue and info.get("production_reason")=="模型与作业单没有可核对的板材标识。":
+                info["production_reason"]=material_issue
             if category=="pallet":
                 info["pallet_bom"]=make_pallet_bom(spec,{i:solids[i-1] for i in indices},discrepancy,specs)
         except ValueError as exc:
@@ -726,6 +817,7 @@ def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
         for key in ("machine_size_mm","machine_layout","nominal_size_mm","dimensions","quantity_basis","group_basis","assembly_reference"):
             if key in spec:
                 info[key]=spec[key]
+        first_sheet=len(parts)
         parts.append(info)
         for page,(fragment,sibling) in enumerate(info.pop("_other_blanks", []),2):
             # One formed carton may yield several different manufactured blanks.
@@ -747,6 +839,15 @@ def prepare_geometry_with_readback(step_path, job, out_dxf, *, job_dir=None):
             info["name"] = f"{part_name}（第1片）"
             parts.append({**info,**sibling,"name":f"{part_name}（第{page}片）",
                           "id":item_id,"layer_prefix":new_prefix,"layers":new_layers})
+        if trial:
+            reason="仅确认试样做法，生产刀版待签。"
+            for sheet in parts[first_sheet:]:
+                holds=sheet.get("machine_hold_reasons",[])
+                sheet.update(trial_only=True,production_status="review",production_reason=reason,
+                             trial_basis=source_note(proc.get("basis")) or source_note(spec.get("trial_process")),
+                             template_confirmed=False,machine_hold_reasons=list(dict.fromkeys([*holds,reason])))
+                if sheet.get("slot_source")=="verified_drawing":
+                    sheet["slot_source"]="trial_drawing"
     if not parts:
         details = [f"{row['id']}：{row.get('detail','实体用途待核。')}" for row in skipped
                    if row["reason"] in ("selection_unverified","unknown")]

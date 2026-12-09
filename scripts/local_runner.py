@@ -77,7 +77,9 @@ def generate(step, job_text, target, paths=None, acad=None, oda=None):
 
 def wizard(initial_action=None):
     from tkinter import Tk, TclError, filedialog
+    from check_update import notify_update
 
+    notify_update()
     root = Tk()
     root.withdraw()
     def choose(**kwargs):

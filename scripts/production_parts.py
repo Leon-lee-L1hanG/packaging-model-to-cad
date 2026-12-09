@@ -87,11 +87,12 @@ def closed_shell(body):
     if discrepancy(local,block(outer).cut(block(inner)))>max(1e-5,body.Volume()*1e-9):
         return None
     return dict(kind="box",wall_mm=sum(sides)/len(sides),
+                outside_mm=[max(outer.xlen,outer.ylen),min(outer.xlen,outer.ylen),outer.zlen],
                 inner_mm=[max(inner.xlen,inner.ylen),min(inner.xlen,inner.ylen),inner.zlen])
 
 
 def shell_plan(body, spec, profile, material):
-    from model_geometry import recognize_box
+    from model_geometry import recognize_box, source_note
     kind = carton_kind(spec)
     if not kind or not profile or not material:
         return None
@@ -110,6 +111,10 @@ def shell_plan(body, spec, profile, material):
         dims = [max(a,b)-2*t,min(a,b)-2*t,h-t if wanted=="cap" else h]
     process = spec.get("process", {})
     args = dict(pieces=process.get("pieces_per_instance"),seam_mm=process.get("seam_mm"))
+    confirmed_flap = (kind in ("half_box","full_box") and process.get("confirmed") is True
+                      and source_note(process.get("basis")) and process.get("flap_mm") is not None)
+    if confirmed_flap:
+        args["measured_flaps_mm"] = [process["flap_mm"]]*2
     supplied = spec.get("production_input")
     if supplied:
         if supplied.get("datum") != "body_inner" or kind not in ("top_cap","bottom_cap"):
@@ -117,6 +122,9 @@ def shell_plan(body, spec, profile, material):
         dims = supplied["dimensions_mm"]
         args.update(datum="body_inner",body_thickness_mm=supplied["body_thickness_mm"])
     plan = calculate_production(profile,kind,material,dims,**args)
+    plan["formed_size_mm"] = box["outside_mm"]
+    if confirmed_flap and plan.get("flap_basis")=="measured":
+        plan["flap_basis"]="confirmed"
     if "thickness_mm" in plan and not isclose(plan["thickness_mm"],box["wall_mm"],abs_tol=1e-5):
         return {"status":"review","reason":"实测壁厚与本地所选板材的厚度不符。"}
     return plan
@@ -124,23 +132,22 @@ def shell_plan(body, spec, profile, material):
 
 def shell_blank(drawing, spec, layers, kind, plan):
     """Draw the representative blank. Its last panel/edge alone absorbs the trim."""
-    from model_geometry import finite, write_blank
+    from model_geometry import slot_width, source_note, write_blank
     from math import isfinite
     piece = plan["pieces"][0]
     w,h = piece["blank_size_mm"]
     f = plan["flap_mm"]
     process = spec.get("process",{})
-    slot = process.get("slot_mm")
-    holds = []
+    slot,slot_source = None,None
+    holds = list(plan.get("machine_hold_reasons",[]))
     cap = kind in ("top_cap","bottom_cap")
     sleeve = kind=="sleeve"
     if not sleeve:
+        slot,slot_source = slot_width(process,spec.get("_default_slot_mm"),min(*piece["panel_spans_mm"],2*f))
         if slot is None:
             holds.append("已按生产尺寸排布，槽宽和刀口形式待核。")
-        else:
-            slot = finite(slot,"slot_mm")
-            if slot <= 0 or slot >= min(*piece["panel_spans_mm"],2*f):
-                raise ValueError("工艺槽宽超出本件摇盖或面板。")
+        elif slot_source=="local_default" and not (process.get("confirmed") is True and source_note(process.get("basis"))):
+            holds.append("槽宽已按本机默认值绘制，本件槽型与槽深待核。")
     cut = [(0,0),(w,0),(w,h),(0,h)]
     if cap:
         a,b = piece["panel_spans_mm"]
@@ -190,6 +197,10 @@ def shell_blank(drawing, spec, layers, kind, plan):
         info.update(seam_mm=plan["seam_mm"],seam_side=side)
     if not sleeve:
         info.update(flap_mm=f)
+        if slot is not None:
+            info.update(slot_mm=slot,slot_source=slot_source,slot_count=4 if cap else 2*(len(piece["panel_spans_mm"])-1))
+    if "flap_basis" in plan:
+        info["flap_basis"]=plan["flap_basis"]
     if holds:
         info["machine_hold_reasons"]=holds
     return info

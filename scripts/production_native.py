@@ -5,7 +5,7 @@ import re
 
 import cadquery as cq
 
-from production_sizes import calculate_production
+from production_sizes import calculate_production, rounded_tail
 
 
 TOL = 1e-5
@@ -194,6 +194,155 @@ def _clip(face, a, b):
     return clipped[0]
 
 
+def _round_measured_tail(face, folds, clipped, xs, wall_range):
+    """Adjust an observed end setback on a four-wall review blank, preserving the other panels."""
+    start, end = xs[-2:]
+    opposite = xs[3] - xs[2]
+    before = end - start
+    # STEP hinge coordinates and cut bounds may differ by a few micrometres.
+    half_grid = round(before * 2) / 2
+    if abs(before - half_grid) > TOL or opposite - before <= TOL:
+        return None
+    after = rounded_tail(opposite, opposite - half_grid)
+    if abs(after - before) < TOL:
+        return None
+    tail = clipped[-1]
+    mid = sum(wall_range) / 2
+    if not any(edge.geomType()=="LINE" and abs(edge.BoundingBox().xmin-end)<TOL
+               and edge.BoundingBox().ymin < mid < edge.BoundingBox().ymax
+               for edge in tail.outerWire().Edges()):
+        return None
+    # A real free edge must bound the wall itself: a projecting flap cannot
+    # establish the shortened wall length. Stretch clear stock inside this panel.
+    creases = [(a,b) for a,b in folds if (a[0]+b[0])/2 > start+TOL]
+    move_x = _axis_map(tail,"x",[(start,start),(end,start+after)],creases)
+    transformed = _moved_section(tail,move_x,lambda y:y,(start,end),wall_range)
+    union = transformed.fuse(*clipped[:-1]).clean().Faces()
+    if (len(union)!=1 or not union[0].isValid() or len(union[0].innerWires())!=len(face.innerWires())
+            or abs(union[0].BoundingBox().xmax-start-after)>TOL):
+        raise ValueError("末段调整后的轮廓无法闭合或孔数有变。")
+    def move(point):
+        x,y = point
+        return (move_x(x),y) if x>start+TOL else point
+    new_folds = [(move(a),move(b)) for a,b in folds]
+    return union[0],new_folds,dict(opposite_panel_mm=opposite,model_tail_mm=before,drawn_tail_mm=after,
+                                  adjustment_mm=after-before,basis="model_setback_review")
+
+
+def native_slots(face, folds, spec, family, *, verified=False):
+    """Read flap throats on the actual outline. Fill only a proved, uncut butt joint."""
+    from model_geometry import slot_width
+    box = face.BoundingBox()
+    vertical = sorted((a[0],min(a[1],b[1]),max(a[1],b[1])) for a,b in folds if abs(a[0]-b[0])<TOL)
+    if len(vertical) not in (2,4):
+        return face,folds,{}
+    xs = [v[0] for v in vertical]+[box.xmax]
+    hinges = defaultdict(list)
+    for index,(a,b) in enumerate(folds):
+        if abs(a[1]-b[1])<TOL:
+            left,right = sorted((a[0],b[0]))
+            col = bisect_right(xs,(left+right)/2)-1
+            hinges[col].append((index,a[1],left,right))
+    if not hinges:
+        return face,folds,{}
+    stock = face
+    adjusted = list(folds)
+    records = []
+    width_datums = {}
+    unresolved = 0
+    vertices_y = [v.Center().y for v in face.outerWire().Vertices()]
+    side_edges = [e.BoundingBox() for e in face.outerWire().Edges() if e.geomType()=="LINE"]
+    standard = spec.get("production_kind") in ("half_box","full_box") or re.search(
+        r"\bfefco[ -]*020[013]\b",str(family),re.I)
+    process = spec.get("process") or {}
+    new_slots_allowed = standard and not verified
+    for col,(x,y0,y1) in enumerate(vertical[1:],1):
+        for sign,wall_end,outer in ((-1,y0,box.ymin),(1,y1,box.ymax)):
+            def at_end(hinge):
+                return sign*(hinge[1]-(y0+y1)/2)>TOL
+            a_end = [h for h in hinges[col-1] if at_end(h)]
+            b_end = [h for h in hinges[col] if at_end(h)]
+            if not a_end and not b_end:
+                continue
+            if len(a_end)!=1 or len(b_end)!=1:
+                unresolved += 1
+                continue
+            i,ya,_,left = a_end[0]
+            j,yb,right,_ = b_end[0]
+            # Inspect the first constant-topology band beyond both flap hinges.
+            # Two straight parallel knife edges are needed for a measured throat.
+            root = max((ya,yb),key=lambda y:sign*y)
+            levels = [y for y in vertices_y if sign*(y-root)>TOL]
+            if not levels:
+                unresolved += 1
+                continue
+            probe = (root+min(levels,key=lambda y:sign*y))/2
+            z = box.zmin
+            section = cq.Edge.makeLine(cq.Vector(xs[col-1],probe,z),cq.Vector(xs[col+1],probe,z))
+            material = sorted((e.BoundingBox().xmin,e.BoundingBox().xmax) for e in face.intersect(section).Edges())
+            throat = next(((hi,lo) for (_,hi),(lo,_) in zip(material,material[1:])
+                           if hi<=x+TOL and lo>=x-TOL and lo-hi>TOL),None)
+            if throat:
+                if all(any(edge.xlen<TOL and abs(edge.xmin-u)<TOL and edge.ymin<probe<edge.ymax
+                           for edge in side_edges) for u in throat):
+                    width = round(throat[1]-throat[0],5)
+                    records.append(("verified_drawing" if verified else "model_flat",width))
+                    width_datums.setdefault(width,(throat[0],throat[1],probe))
+                else:
+                    unresolved += 1
+                continue
+            # Each flap must have its own horizontal score ending on the same
+            # vertical score. A step, an existing notch or offset has priority.
+            if not new_slots_allowed or max(abs(left-x),abs(right-x),abs(ya-yb),abs(ya-wall_end))>TOL:
+                unresolved += 1
+                continue
+            width,source = slot_width(process,spec.get("_default_slot_mm"),min(x-xs[col-1],xs[col+1]-x))
+            if width is None:
+                unresolved += 1
+                continue
+            plane = cq.Workplane("XY",origin=(x,(outer+root)/2,z))
+            opening = cq.Face.makeFromWires(plane.rect(width,abs(outer-root)).val())
+            # A full strip of stock to the outer cut proves that no hole, bevel
+            # or shorter flap will be overwritten by the rectangular punch.
+            if abs(stock.intersect(opening).Area()-opening.Area())>max(1e-5,opening.Area()*1e-9):
+                unresolved += 1
+                continue
+            remaining = stock.cut(opening).clean().Faces()
+            if len(remaining)!=1 or not remaining[0].isValid() or len(remaining[0].innerWires())!=len(stock.innerWires()):
+                unresolved += 1
+                continue
+            stock = remaining[0]
+            for index,new_end in ((i,x-width/2),(j,x+width/2)):
+                a,b = adjusted[index]
+                adjusted[index]=((new_end,a[1]),b) if abs(a[0]-x)<TOL else (a,(new_end,b[1]))
+            records.append((source,width))
+            width_datums.setdefault(width,(x-width/2,x+width/2,probe))
+    if not records and not unresolved:
+        return stock,adjusted,{}
+    sources = {source for source,_ in records}
+    widths = sorted({w for _,w in records})
+    info = {"slot_source":next(iter(sources)) if len(sources)==1 else "mixed" if sources else "review",
+            "slot_count":len(records),"slot_widths_mm":widths}
+    info["slot_dimensions"]=[dict(type="x",feature="slot_width",p1=[lo-box.xmin,y-box.ymin],
+                                  p2=[hi-box.xmin,y-box.ymin],row=1) for lo,hi,y in width_datums.values()]
+    if sources.intersection(("local_default","work_order")):
+        info["added_flap_slots"]=True
+    if len(widths)==1:
+        info["slot_mm"]=widths[0]
+    if len(sources)>1:
+        info["slot_details"]=[dict(source=s,width_mm=w) for s,w in records]
+    holds=[]
+    if unresolved:
+        info["unresolved_slot_locations"]=unresolved
+        if not verified:
+            holds.append("部分相邻摇盖的槽型或槽底折位未能唯一核定，请对照本件生产刀版。")
+    if process.get("slot_mm") is not None and any(s=="model_flat" and abs(w-float(process["slot_mm"]))>TOL for s,w in records):
+        holds.append("原生平展实测槽宽与本单指定值不一致，已保留原形，请核对适用版次。")
+    if holds:
+        info["machine_hold_reasons"]=holds
+    return stock,adjusted,info
+
+
 def reshape_native(face, folds, sections, folded, spec, family, thickness):
     """Return one XY face, crease list and size summary per manufactured blank."""
     box=face.BoundingBox()
@@ -266,50 +415,46 @@ def reshape_native(face, folds, sections, folded, spec, family, thickness):
         datum="inner"
     else:
         raise ValueError("独立两壁箱片需从配套对侧箱壁量取成型尺寸。")
+    bottom=min(lo for lo,hi in wall_ranges.values())
+    top=max(hi for lo,hi in wall_ranges.values())
+    # The model already defines each flap and its setback. Keep those knife
+    # edges at their measured distance from the adjacent physical hinge.
+    measured_flaps = [d for d in (bottom-box.ymin,box.ymax-top) if d>TOL]
+    if len(measured_flaps)!=end_count:
+        raise ValueError("摇盖外缘与原生各端折位不一致，需核对本件的同版平展。")
     sizes=calculate_production(spec.get("_production_profile"),kind,spec.get("_production_material"),
                                measured,datum=datum,seam_mm=seam,pieces=2 if span==2 else None,
-                               flap_ends=end_count)
+                               flap_ends=end_count,measured_flaps_mm=measured_flaps,
+                               short_side_first=widths[1]<widths[2]-TOL)
     if sizes["status"]!="calculated":
+        missing_grade = spec.get("_production_profile") is None or not spec.get("_production_material")
+        if missing_grade and kind=="half_box" and span==4:
+            adjusted = _round_measured_tail(face,folds,clipped,xs,wall_ranges[span])
+            if adjusted:
+                face,folds,record = adjusted
+                return [(face,folds)],{**sizes,"tail_rounding":record}
         raise ValueError(sizes["reason"])
     if abs(sizes["thickness_mm"]-thickness)>TOL:
         raise ValueError("板材表标称厚度与同版建模板厚不符。")
-    # Nominal flap depth describes the longest flap. Short flaps and staggered
-    # wall ends keep their measured setback from that datum.
-    bottom=min(p[0] for p in wall_ranges.values())
-    top=max(p[1] for p in wall_ranges.values())
-    cuts=[f.BoundingBox() for f in clipped]
-    original_flap=max(max(lo-cuts[c].ymin,cuts[c].ymax-hi) for c,(lo,hi) in wall_ranges.items())
     dy=sizes["production_mm"][2]-(top-bottom)
-    df=sizes["flap_mm"]-original_flap if end_count else 0.
     sets=[list(range(1,span+1))]
     if span==4 and len(sizes["pieces"])==2:
         sets=[[1,2],[3,4]]
     finished=[]
     for index,columns in enumerate(sets):
         nominal=sizes["pieces"][index if span==4 else 0]
-        spans=nominal["panel_spans_mm"][:]
-        # The first wall in the source is not necessarily the long wall.
-        if widths[1]<widths[2]-TOL:
-            p=sizes["production_mm"]
-            spans=[p[1],p[0]]*(len(spans)//2)
-            spans[-1]-=sizes["end_trim_mm"]
+        spans=nominal["panel_spans_mm"]
         new_x=0.
         surfaces=[]
         scores=[]
         for j,(col,width) in enumerate(zip([0,*columns],[sizes["seam_mm"],*spans],strict=True)):
             a,b=xs[col:col+2]
             xrefs=[(a,new_x),(b,new_x+width)]
-            c=cuts[col]
             if col:
                 lo,hi=wall_ranges[col]
-                ym=[(lo,lo),(hi,hi+dy)]
-                if c.ymin<lo-TOL:
-                    ym.insert(0,(c.ymin,c.ymin-df))
-                if c.ymax>hi+TOL:
-                    ym.append((c.ymax,c.ymax+dy+df))
             else:
                 lo,hi=bottom,top
-                ym=[(lo,lo),(hi,hi+dy)]
+            ym=[(lo,lo),(hi,hi+dy)]
             axis_folds=[((x0,y),(x1,y)) for y,x0,x1 in horizontal[col]]
             for x,low,high in vertical:
                 if abs(x-a)<TOL or abs(x-b)<TOL:

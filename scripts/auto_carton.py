@@ -107,9 +107,11 @@ def _dimensions(space, cut_layer="CUT", fold_layer="FOLD"):
     uprights = sorted((min((a,b),key=lambda p:p.y) for a,b in folds if abs(a.x-b.x)<TOL),key=lambda p:p.x)
     across = [(a,b) if a.x<b.x else (b,a) for a,b in folds if abs(a.y-b.y)<TOL]
     result = []
-    def dim(axis, a, b, row):
+    def dim(axis, a, b, row, feature=None):
         if abs(getattr(a,axis)-getattr(b,axis))>TOL:
             result.append(dict(type=axis,p1=[a.x,a.y],p2=[b.x,b.y],row=row))
+            if feature:
+                result[-1]["feature"]=feature
     if cuts and uprights:
         left = min(cuts,key=lambda p:(p.x,p.y))
         if abs(left.x)<TOL:
@@ -127,7 +129,7 @@ def _dimensions(space, cut_layer="CUT", fold_layer="FOLD"):
     def vertical(role, a, b, row):
         length = round(abs(a.y-b.y), 4)
         if (role,length) not in seen:
-            dim("y",a,b,row)
+            dim("y",a,b,row,feature=role)
             seen.add((role,length))
     for column in sorted(walls,reverse=True):
         hinges = sorted(walls[column],key=lambda pair:pair[1].y)

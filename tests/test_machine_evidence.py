@@ -45,7 +45,7 @@ class MachineEvidenceTests(unittest.TestCase):
         self.args.machine_paths = None
         build(self.args)
         notes = [e.plain_text() for e in ezdxf.readfile(self.args.output).modelspace().query('MTEXT[layer=="INFO"]')]
-        self.assertTrue(any("单片名义展开" in text for text in notes))
+        self.assertTrue(any("规格：" in text and "每片左钉条" in text and "生产待核" in text for text in notes))
 
     def test_customer_quantity_override_is_traced_in_cut_manifest(self):
         board = self.job["parts"][0]

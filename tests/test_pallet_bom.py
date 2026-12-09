@@ -75,7 +75,7 @@ class PalletBom(unittest.TestCase):
         self.assertEqual(len(horizontal),4)
         self.assertTrue(all(e.dxf.end.x-e.dxf.start.x==140. for e in horizontal))
         labels={e.plain_text():e for e in ms.query("TEXT")}
-        self.assertEqual(sum(e.plain_text()=="160×32×12" for e in ms.query("TEXT")),2)
+        self.assertEqual(sum(e.plain_text()=="160*32*12" for e in ms.query("TEXT")),2)
         for name in ("序号","代号","名称","数量","材料","备注"):
             self.assertEqual(labels[name].dxf.align_point.y,107)
             self.assertEqual(labels[name].dxf.height,5)
